@@ -53,6 +53,13 @@ local function lower(s)
     return (s:gsub("\208\129", "\209\145"))
 end
 
+local function upper(s)
+    s = s:upper()
+    s = s:gsub("\208([\176-\191])", function(c) return "\208" .. string.char(c:byte() - 32) end)
+    s = s:gsub("\209([\128-\143])", function(c) return "\208" .. string.char(c:byte() + 32) end)
+    return (s:gsub("\209\145", "\208\129"))
+end
+
 local function sort_key(name)
     return (lower(name):gsub("%d+", function(d) return ("0"):rep(math.max(0, 12 - #d)) .. d end))
 end
@@ -261,6 +268,7 @@ function Ass:text(x, y, s, size, color, op)
     local tags = string.format("\\an%d\\pos(%s,%s)\\fn%s\\fs%d\\b%d\\bord%s\\shad0\\1c%s\\1a&H%02X&\\3c&H000000&\\3a&H%02X&\\q2",
         op.an or 4, f1(x), f1(y), o.font, size, op.bold and 1 or 0, op.bord or 0,
         ass_color(color), op.alpha or 0, op.bord_alpha or 0x70)
+    if op.sp then tags = tags .. "\\fsp" .. op.sp end
     if op.clip then
         tags = tags .. string.format("\\clip(%d,%d,%d,%d)", op.clip[1], op.clip[2], op.clip[3], op.clip[4])
     end
@@ -321,6 +329,9 @@ local function icon(a, kind, cx, cy, s, color, alpha)
     elseif kind == "pause" then
         a:shape(rrect(cx - s * 0.32, cy - s * 0.4, s * 0.22, s * 0.8, s * 0.05), color, alpha)
         a:shape(rrect(cx + s * 0.1, cy - s * 0.4, s * 0.22, s * 0.8, s * 0.05), color, alpha)
+    elseif kind == "chevron_l" then
+        a:shape(poly({ cx + s * 0.18, cy - s * 0.4, cx + s * 0.02, cy - s * 0.4, cx - s * 0.26, cy,
+            cx + s * 0.02, cy + s * 0.4, cx + s * 0.18, cy + s * 0.4, cx - s * 0.1, cy }), color, alpha)
     elseif kind == "chevron" then
         a:shape(poly({ cx - s * 0.18, cy - s * 0.4, cx - s * 0.02, cy - s * 0.4, cx + s * 0.26, cy,
             cx - s * 0.02, cy + s * 0.4, cx - s * 0.18, cy + s * 0.4, cx + s * 0.1, cy }), color, alpha)
@@ -337,6 +348,7 @@ end
 local H = 800
 local W = 1280
 local SCALE = 1
+local PX_W, PX_H = 1280, 800
 local overlay = mp.create_osd_overlay("ass-events")
 local hits = {}
 local render -- forward
@@ -351,6 +363,7 @@ end
 mp.observe_property("osd-dimensions", "native", function(_, d)
     if d and d.w and d.h and d.w > 0 and d.h > 0 then
         SCALE = d.h / H
+        PX_W, PX_H = d.w, d.h
         W = round(H * d.w / d.h)
         request_render()
     end
@@ -453,11 +466,14 @@ local function draw_hints(a, x, y, list)
     return x
 end
 
-local function draw_bg(a, glow)
+-- Фон: тёмная база и мягкие пятна света в цвет выбранного файла
+local function draw_bg(a, tint)
     a:shape(rrect(0, 0, W, H, 0), C.bg, 0)
-    if glow ~= false then
-        a:shape(circle(W * 0.1, -60, 380), C.accent, 0xD8, "\\blur100")
-        a:shape(circle(W * 0.98, H + 80, 340), C.violet, 0xDC, "\\blur100")
+    if tint ~= false then
+        tint = tint or C.accent
+        a:shape(circle(W * 0.06, -30, 430), tint, 0xC4, "\\blur120")
+        a:shape(circle(W * 0.5, -200, 320), tint, 0xE2, "\\blur120")
+        a:shape(circle(W * 0.98, H + 80, 360), C.violet, 0xD8, "\\blur110")
     end
 end
 
@@ -498,13 +514,16 @@ local function draw_status(a, y)
 end
 
 ---------------------------------------------------------------------------
--- Миниатюры: отдельный процесс mpv рендерит кадр в raw BGRA,
--- который выводится через overlay-add.
+-- Миниатюры: отдельный процесс mpv рендерит кадр в raw BGRA с готовой
+-- альфой (скруглённые углы, мягко тающий фон-заставка) и заодно печатает
+-- длительность, разрешение и теги. overlay-add выводит картинку поверх OSD.
 ---------------------------------------------------------------------------
 
-local thumbs = { status = {}, queue = {}, running = 0, want = {}, shown = {} }
-local MAX_SLOTS = 24
+local thumbs = { status = {}, queue = {}, running = 0, want = {}, shown = {}, meta = {}, color = {},
+    plain = false, ready = false }
+local MAX_SLOTS = 40
 local mode = "browser"
+local dir_cache = {}
 
 local function file_size(path)
     local f = io.open(path, "rb")
@@ -524,54 +543,165 @@ local function thumb_status(file, need)
     return st
 end
 
+local function src_key(src) return hash(src.path .. "|" .. tostring(src.size) .. "|" .. tostring(src.mtime)) end
+
+-- Альфа скруглённого прямоугольника для geq (запятые экранированы для lavfi)
+local function rounded_alpha(r)
+    return string.format("clip((%d-hypot(max(max(%d-X\\,X-(W-1-%d))\\,0)\\,max(max(%d-Y\\,Y-(H-1-%d))\\,0))+0.5)*255\\,0\\,255)",
+        r, r, r, r, r)
+end
+-- Фон-заставка: прозрачная слева и снизу, проявляется к правому краю экрана
+local HERO_ALPHA = "255*pow(min(1\\,X/(W*0.55))\\,1.4)*min(1\\,(H-1-Y)/(H*0.4))*min(1\\,Y/(H*0.1))"
+
+-- overlay-add ждёт BGRA с premultiplied alpha
+local function premul_vf(A, dim)
+    local m = dim and string.format("*%.2f", dim) or ""
+    local function ch(c) return string.format("%s='%s(X\\,Y)*(%s)/255%s'", c, c, A, m) end
+    return string.format("format=rgba,geq=%s:%s:%s:a='%s',format=bgra", ch("r"), ch("g"), ch("b"), A)
+end
+
+local META_MSG = "DPMETA\t${=duration:}\t${width:}\t${height:}\t${video-format:}\t${metadata/by-key/artist:}\t${metadata/by-key/album:}\t${metadata/by-key/title:}"
+
+local function parse_meta(text)
+    local line = text and text:match("DPMETA\t[^\r\n]*")
+    if not line then return nil end
+    local f = {}
+    for v in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = v end
+    local function s(v) return (v and v ~= "") and v or nil end
+    return { line = line, dur = tonumber(f[2]), w = tonumber(f[3]), h = tonumber(f[4]), vcodec = s(f[5]),
+        artist = s(f[6]), album = s(f[7]), title = s(f[8]) }
+end
+
+local function get_meta(src)
+    if not src or not src.path then return nil end
+    local k = src_key(src)
+    local m = thumbs.meta[k]
+    if m == nil then
+        local f = io.open(THUMB_DIR .. "/" .. k .. ".meta", "r")
+        m = f and parse_meta(f:read("*a")) or false
+        if f then f:close() end
+        thumbs.meta[k] = m
+    end
+    return m or nil
+end
+
+local function job_vf(job)
+    local base = string.format("scale=%d:%d:force_original_aspect_ratio=increase:flags=bicubic,crop=%d:%d,setsar=1",
+        job.w, job.h, job.w, job.h)
+    if thumbs.plain or job.style == "plain" then return "lavfi=[" .. base .. ",format=bgra]" end
+    local r = tonumber(job.style:match("^card(%d+)$"))
+    if r then return "lavfi=[" .. base .. "," .. premul_vf(rounded_alpha(math.max(1, round(r * SCALE)))) .. "]" end
+    return "lavfi=[" .. base .. "," .. premul_vf(HERO_ALPHA, 0.88) .. "]"
+end
+
 local run_thumb_jobs
 run_thumb_jobs = function()
+    if not thumbs.ready then return end
     while thumbs.running < o.thumb_workers and #thumbs.queue > 0 do
         local job = table.remove(thumbs.queue, 1)
         if not thumbs.status[job.file] then
             thumbs.status[job.file] = "pending"
             thumbs.running = thumbs.running + 1
             local tmp = job.file .. ".tmp"
-            local vf = string.format("lavfi=[scale=%d:%d:force_original_aspect_ratio=increase:flags=bicubic,crop=%d:%d,setsar=1,format=bgra]",
-                job.w, job.h, job.w, job.h)
-            local args = { o.mpv_bin, "--no-config", "--msg-level=all=no", "--no-audio", "--no-sub",
-                "--hwdec=no", "--frames=1", "--vf=" .. vf, "--ovc=rawvideo", "--of=rawvideo", "--o=" .. tmp }
+            local args = { o.mpv_bin, "--no-config", "--msg-level=all=no,term-msg=info", "--no-audio", "--no-sub",
+                "--hwdec=no", "--frames=1", "--vf=" .. job_vf(job), "--ovc=rawvideo", "--of=rawvideo", "--o=" .. tmp,
+                "--term-playing-msg=" .. META_MSG }
             if job.kind == "video" then args[#args + 1] = "--start=20%" end
             args[#args + 1] = "--"
             args[#args + 1] = job.path
             mp.command_native_async({ name = "subprocess", args = args, playback_only = false,
-                capture_stdout = true, capture_stderr = true }, function()
+                capture_stdout = true, capture_stderr = true }, function(_, res)
                 thumbs.running = thumbs.running - 1
+                local m = res and parse_meta((res.stdout or "") .. "\n" .. (res.stderr or ""))
+                if m and not thumbs.meta[job.mkey] then
+                    thumbs.meta[job.mkey] = m
+                    local f = io.open(THUMB_DIR .. "/" .. job.mkey .. ".meta", "w")
+                    if f then f:write(m.line, "\n"); f:close() end
+                end
                 local sz = file_size(tmp)
                 if sz and sz >= job.w * job.h * 4 then
                     os.rename(tmp, job.file)
                     thumbs.status[job.file] = "ready"
                 else
                     os.remove(tmp)
-                    local m = io.open(job.file .. ".fail", "w")
-                    if m then m:close() end
+                    local mk = io.open(job.file .. ".fail", "w")
+                    if mk then mk:close() end
                     thumbs.status[job.file] = "fail"
                 end
-                if mode == "browser" then request_render() end
+                request_render()
                 run_thumb_jobs()
             end)
         end
     end
 end
 
-local function thumb_request(slot, it, x, y, w, h)
-    if not o.thumbnails or slot > MAX_SLOTS then return false end
+-- Проверка, что в сборке ffmpeg есть geq; иначе миниатюры будут без скруглений
+local function probe_thumbs()
+    if not o.thumbnails then thumbs.ready = true; return end
+    local tmp = THUMB_DIR .. "/probe.tmp"
+    mp.command_native_async({ name = "subprocess", playback_only = false, capture_stdout = true, capture_stderr = true,
+        args = { o.mpv_bin, "--no-config", "--msg-level=all=no", "--frames=1",
+            "--vf=lavfi=[" .. premul_vf(rounded_alpha(6)) .. "]", "--ovc=rawvideo", "--of=rawvideo", "--o=" .. tmp,
+            "av://lavfi:color=c=red:s=32x32:d=1" } }, function()
+        local ok = (file_size(tmp) or 0) >= 32 * 32 * 4
+        os.remove(tmp)
+        if not ok then
+            thumbs.plain = true
+            msg.warn("в ffmpeg нет geq: миниатюры без скруглений")
+        end
+        thumbs.ready = true
+        request_render()
+    end)
+end
+
+-- style: "card<радиус>" — карточка со скруглением, "hero" — фон-заставка, "plain" — как есть
+local function thumb_file(src, w, h, style, queue, front)
+    if not o.thumbnails or not src or not src.path then return nil end
     local pw, ph = round(w * SCALE), round(h * SCALE)
-    local key = hash(it.path .. "|" .. tostring(it.size) .. "|" .. tostring(it.mtime))
-    local file = string.format("%s/%s_%dx%d.bgra", THUMB_DIR, key, pw, ph)
+    local file = string.format("%s/%s_%dx%d_%s.bgra", THUMB_DIR, src_key(src), pw, ph, style)
     local st = thumb_status(file, pw * ph * 4)
-    if st == "ready" then
-        thumbs.want[slot] = { file = file, x = round(x * SCALE), y = round(y * SCALE), w = pw, h = ph }
-        return true
-    elseif st == nil then
-        thumbs.queue[#thumbs.queue + 1] = { file = file, path = it.path, kind = it.kind, w = pw, h = ph }
+    if st == nil and queue ~= false then
+        local job = { file = file, path = src.path, kind = src.kind, w = pw, h = ph, style = style, mkey = src_key(src) }
+        if front then table.insert(thumbs.queue, 1, job) else thumbs.queue[#thumbs.queue + 1] = job end
     end
-    return false
+    return file, st, pw, ph
+end
+
+local function thumb_show(slot, file, x, y, pw, ph)
+    if slot > MAX_SLOTS then return end
+    thumbs.want[slot] = { file = file, x = round(x * SCALE), y = round(y * SCALE), w = pw, h = ph }
+end
+
+-- Средний цвет картинки (для цветной подсветки фона под выбранный файл)
+local function thumb_color(file, pw, ph)
+    local c = thumbs.color[file]
+    if c ~= nil then return c or nil end
+    local f = io.open(file, "rb")
+    if not f then return nil end
+    local data = f:read("*a")
+    f:close()
+    local rs, gs, bs, n = 0, 0, 0, 0
+    for yy = 1, 6 do
+        for xx = 1, 8 do
+            local i = (math.floor(ph * yy / 7) * pw + math.floor(pw * xx / 9)) * 4 + 1
+            local b, g, r = data:byte(i, i + 2)
+            if r then rs, gs, bs, n = rs + r, gs + g, bs + b, n + 1 end
+        end
+    end
+    c = false
+    if n > 0 then
+        local r, g, b = rs / n, gs / n, bs / n
+        if math.max(r, g, b) - math.min(r, g, b) > 14 then
+            local gray = (r + g + b) / 3
+            r, g, b = gray + (r - gray) * 1.9, gray + (g - gray) * 1.9, gray + (b - gray) * 1.9
+            local mx = math.max(r, g, b, 1)
+            local k = 235 / mx
+            c = string.format("#%02X%02X%02X", clamp(round(r * k), 0, 255), clamp(round(g * k), 0, 255),
+                clamp(round(b * k), 0, 255))
+        end
+    end
+    thumbs.color[file] = c
+    return c or nil
 end
 
 local function thumbs_commit()
@@ -598,6 +728,8 @@ end
 
 local B = { path = nil, items = {}, cursor = 1, top = 1, stack = {}, root = nil, error = nil, quit_until = 0, center = false }
 local SORTS = { "Имя", "Дата", "Размер" }
+-- Картинки-обложки папки: в сетке их не показываем, если рядом есть видео или музыка
+local COVER_NAMES = { poster = true, cover = true, folder = true, fanart = true, backdrop = true, front = true }
 local SKIP = { ["System Volume Information"] = true, ["$RECYCLE.BIN"] = true, ["$Recycle.Bin"] = true, ["lost+found"] = true }
 
 local function scan_dir(path)
@@ -626,6 +758,15 @@ local function scan_dir(path)
             end
         end
     end
+    local has_av = false
+    for _, it in ipairs(items) do if it.kind == "video" or it.kind == "audio" then has_av = true; break end end
+    if has_av and not state.show_all then
+        local kept = {}
+        for _, it in ipairs(items) do
+            if not (it.kind == "image" and COVER_NAMES[lower(it.title)]) then kept[#kept + 1] = it end
+        end
+        items = kept
+    end
     table.sort(items, function(a, b)
         if a.is_dir ~= b.is_dir then return a.is_dir == true end
         if state.sort == 2 and (a.mtime or 0) ~= (b.mtime or 0) then return (a.mtime or 0) > (b.mtime or 0) end
@@ -651,11 +792,34 @@ local function read_mounts()
 end
 
 local HOME_DIRS = {
-    { "Videos", "Видео" }, { "Music", "Музыка" }, { "Pictures", "Изображения" }, { "Downloads", "Загрузки" },
+    { "Videos", "Видео", "video" }, { "Music", "Музыка", "audio" }, { "Pictures", "Изображения", "image" },
+    { "Downloads", "Загрузки", "dir" },
 }
 
+-- «Продолжить просмотр»: недосмотренные файлы, которые сейчас доступны
+local MAX_CONT = 5
+local function continue_items()
+    local list = {}
+    for p, pr in pairs(state.progress) do
+        if type(pr) == "table" and pr.pos then list[#list + 1] = { p, pr.t or 0 } end
+    end
+    table.sort(list, function(x, y) if x[2] ~= y[2] then return x[2] > y[2] end return x[1] < y[1] end)
+    local items = {}
+    for _, e in ipairs(list) do
+        if #items >= MAX_CONT then break end
+        local fi = utils.file_info(e[1])
+        if fi and fi.is_file then
+            local n = basename(e[1])
+            local ext = n:match("%.([^%./]+)$")
+            items[#items + 1] = { title = ext and n:sub(1, #n - #ext - 1) or n, name = n, ext = ext and ext:lower(),
+                path = e[1], kind = kind_of(e[1]), size = fi.size, mtime = fi.mtime, cont = true, key = "" }
+        end
+    end
+    return items
+end
+
 local function find_home_items()
-    local items, seen = {}, {}
+    local items, seen = continue_items(), {}
     local mounts = read_mounts()
     local user = os.getenv("USER") or "deck"
     local function add_drive(p, kind, sub)
@@ -690,13 +854,14 @@ local function find_home_items()
     end
     for r in (o.roots or ""):gmatch("[^;]+") do
         r = r:gsub("^%s+", ""):gsub("%s+$", "")
-        if r ~= "" and utils.file_info(r) then add_drive(r, "drive", "Папка · " .. r) end
+        if r ~= "" and utils.file_info(r) then add_drive(r, "drive", "Папка · " .. (HOME ~= "" and starts_with(r, HOME .. "/") and ("~" .. r:sub(#HOME + 1)) or r)) end
     end
     local rfi = utils.file_info(RECV_DIR)
     if rfi and rfi.is_dir then
         add_drive(RECV_DIR, "home", "Steam Deck · ~/Videos/Deck Player")
         items[#items].title = "Принятые по Wi-Fi"
         items[#items].kind = "wifi"
+        items[#items].drive = false
     end
     for _, hd in ipairs(HOME_DIRS) do
         local p = join(HOME, hd[1])
@@ -704,7 +869,7 @@ local function find_home_items()
         if fi and fi.is_dir and utils.readdir(p) then
             local n = #items
             add_drive(p, "home", "Steam Deck · ~/" .. hd[1])
-            if #items > n then items[#items].title = hd[2] end
+            if #items > n then items[#items].title = hd[2]; items[#items].icon = hd[3] end
         end
     end
     items[#items + 1] = { title = "Приём по Wi-Fi", name = "wifi", path = "wifi:", kind = "wifi",
@@ -720,6 +885,7 @@ end
 
 local function load_items()
     B.error = nil
+    dir_cache = {}
     if B.path == nil then
         B.items = find_home_items()
     else
@@ -794,6 +960,54 @@ local pending_load = false
 local osd_until = 0
 local info_open = false
 local slideshow_timer = nil
+local vol_until = 0
+local seek_fx = { total = 0, t = -10 }
+local upnext_left -- ниже, в рендере плеера
+
+local src_cache = {}
+local function file_src(p)
+    if not p then return nil end
+    local s = src_cache[p]
+    if s == nil then
+        local fi = utils.file_info(p)
+        s = fi and { path = p, kind = kind_of(p), size = fi.size, mtime = fi.mtime } or false
+        src_cache[p] = s
+    end
+    return s or nil
+end
+
+local function even(n) return math.max(2, math.floor(n / 2) * 2) end
+
+-- Обложка на экране музыки (в координатах интерфейса)
+local function art_rect()
+    local S = round(H * 0.56)
+    return round(W * 0.075), round((H - S) / 2 - 36), S
+end
+
+-- Музыка: размытая обложка во весь экран + чёткая обложка со скруглением слева
+local function art_vf()
+    local pw, ph = even(PX_W), even(PX_H)
+    local ax, ay, S = art_rect()
+    local s = even(S * SCALE)
+    local fg = string.format("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1", s, s, s, s)
+    if not thumbs.plain then
+        fg = fg .. string.format(",format=rgba,geq=r='r(X\\,Y)':g='g(X\\,Y)':b='b(X\\,Y)':a='%s'", rounded_alpha(round(24 * SCALE)))
+    end
+    local qw, qh = even(pw / 4), even(ph / 4)
+    return string.format("lavfi=[split=2[bg][fg];[bg]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1,"
+        .. "boxblur=lr=12:lp=3,scale=%d:%d,eq=brightness=-0.34:saturation=1.25[b];[fg]%s[f];[b][f]overlay=%d:%d]",
+        qw, qh, qw, qh, pw, ph, fg, round(ax * SCALE), round(ay * SCALE))
+end
+
+-- Фото: вместо чёрных полей — то же фото, размытое и затемнённое
+local function photo_vf()
+    local pw, ph = even(PX_W * 2), even(PX_H * 2)
+    local qw, qh = even(PX_W / 4), even(PX_H / 4)
+    return string.format("lavfi=[split=2[bg][fg];[bg]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1,"
+        .. "boxblur=lr=10:lp=3,scale=%d:%d,eq=brightness=-0.22:saturation=1.2[b];"
+        .. "[fg]scale=%d:%d:force_original_aspect_ratio=decrease,setsar=1[f];[b][f]overlay=(W-w)/2:(H-h)/2]",
+        qw, qh, qw, qh, pw, ph, pw, ph)
+end
 local set_bindings, browser_bindings, player_bindings -- forward
 
 local function stop_slideshow()
@@ -861,10 +1075,26 @@ end
 
 local open_wifi -- объявлено ниже
 
+-- Запуск файла вместе с соседями по папке (для «Продолжить просмотр»)
+local function play_in_folder(path)
+    local dir = path:match("^(.*)/[^/]+$")
+    local kind = kind_of(path)
+    local paths, start = {}, 1
+    for _, x in ipairs(dir and scan_dir(dir) or {}) do
+        if x.kind == kind then
+            paths[#paths + 1] = x.path
+            if x.path == path then start = #paths end
+        end
+    end
+    if #paths == 0 then paths = { path } end
+    start_playback(paths, start, kind)
+end
+
 local function activate()
     local it = B.items[B.cursor]
     if not it then return end
     if it.wifi then open_wifi()
+    elseif it.cont then play_in_folder(it.path)
     elseif it.is_dir then open_dir(it)
     elseif it.kind == "other" then start_playback({ it.path }, 1, "video")
     else play_folder(true) end
@@ -879,7 +1109,7 @@ local function record_progress(path, kind, pos, dur, eof)
         state.watched[path] = true
         state.progress[path] = nil
     elseif pos and pos > 15 then
-        state.progress[path] = { pos = math.floor(pos), dur = dur and math.floor(dur) }
+        state.progress[path] = { pos = math.floor(pos), dur = dur and math.floor(dur), t = os.time() }
     end
     save_state()
 end
@@ -892,6 +1122,12 @@ mp.add_hook("on_load", 50, function()
         mp.set_property("file-local-options/start", tostring(r.pos))
         cur.resumed = r.pos
     end
+    local k = p and kind_of(p)
+    if k == "audio" then
+        mp.set_property("file-local-options/vf", art_vf())
+    elseif k == "image" and not p:lower():match("%.gif$") then
+        mp.set_property("file-local-options/vf", photo_vf())
+    end
 end)
 
 mp.register_event("start-file", function()
@@ -899,6 +1135,7 @@ mp.register_event("start-file", function()
     cur.path = mp.get_property("path")
     cur.kind = kind_of(cur.path)
     cur.pos, cur.dur, cur.loading, cur.has_cover = nil, nil, true, false
+    cur.src = file_src(cur.path)
     mp.set_property_number("video-zoom", 0)
     mp.set_property_number("video-pan-x", 0)
     mp.set_property_number("video-pan-y", 0)
@@ -908,12 +1145,7 @@ end)
 mp.register_event("file-loaded", function()
     cur.loading = false
     cur.has_cover = mp.get_property_native("current-tracks/video") ~= nil
-    if cur.kind == "audio" then
-        mp.set_property_number("file-local-options/video-margin-ratio-left", 0.06)
-        mp.set_property_number("file-local-options/video-margin-ratio-right", 0.5)
-        mp.set_property_number("file-local-options/video-margin-ratio-top", 0.12)
-        mp.set_property_number("file-local-options/video-margin-ratio-bottom", 0.27)
-    elseif cur.path and cur.path:lower():match("%.gif$") then
+    if cur.path and cur.path:lower():match("%.gif$") then
         mp.set_property("file-local-options/loop-file", "inf")
     end
     if cur.resumed then toast("Продолжаем с " .. fmt_time(cur.resumed) .. "   ·   L3 — с начала", 3.5) end
@@ -952,6 +1184,8 @@ end
 
 local function seek(d)
     mp.command_native({ "seek", tostring(d), "relative" })
+    if now() - seek_fx.t > 0.9 or (seek_fx.total > 0) ~= (d > 0) then seek_fx.total = 0 end
+    seek_fx.total, seek_fx.t = seek_fx.total + d, now()
     show_osd(3)
 end
 
@@ -966,7 +1200,8 @@ end
 
 local function change_volume(d)
     mp.command_native({ "add", "volume", tostring(d) })
-    toast("Громкость " .. round(mp.get_property_number("volume", 0)) .. "%", 1.2)
+    vol_until = now() + 1.4
+    request_render()
 end
 
 local function chan_label(n)
@@ -1085,13 +1320,7 @@ set_bindings = function(map)
     end
 end
 
-local function list_rows() return math.max(1, math.floor((H - 72 - 8 - 120) / 76)) end
-
-local function move(d)
-    if #B.items == 0 then return end
-    B.cursor = clamp(B.cursor + d, 1, #B.items)
-    request_render()
-end
+local nav, nav_jump -- раскладка и навигация по сетке — в рендере браузера
 
 local function browser_back()
     if go_back() then return end
@@ -1109,16 +1338,16 @@ end
 
 browser_bindings = function()
     return {
-        { K.up, function() move(-1) end, true },
-        { K.down, function() move(1) end, true },
-        { K.lb, function() move(-list_rows()) end, true },
-        { K.rb, function() move(list_rows()) end, true },
-        { K.lt, function() move(-#B.items) end },
-        { K.rt, function() move(#B.items) end },
+        { K.up, function() nav("up") end, true },
+        { K.down, function() nav("down") end, true },
+        { K.left, function() nav("left") end, true },
+        { K.right, function() nav("right") end, true },
+        { K.lb, function() nav_jump("up") end, true },
+        { K.rb, function() nav_jump("down") end, true },
+        { K.lt, function() nav_jump("first") end },
+        { K.rt, function() nav_jump("last") end },
         { K.ok, activate },
-        { K.right, function() local it = B.items[B.cursor]; if it and it.is_dir then open_dir(it) end end },
         { K.back, browser_back },
-        { K.left, function() go_back() end },
         { K.x, function() play_folder(false) end },
         { K.y, function()
             state.sort = state.sort % #SORTS + 1
@@ -1133,8 +1362,8 @@ browser_bindings = function()
         { K.start, function() reload_keep_focus(); toast("Список обновлён", 1.2) end },
         { K.quit, function() mp.command("quit") end },
         { { "MBTN_LEFT" }, function() handle_hits() end },
-        { { "WHEEL_UP" }, function() move(-1) end },
-        { { "WHEEL_DOWN" }, function() move(1) end },
+        { { "WHEEL_UP" }, function() nav("up") end },
+        { { "WHEEL_DOWN" }, function() nav("down") end },
     }
 end
 
@@ -1267,7 +1496,213 @@ end)
 -- Рендер: браузер
 ---------------------------------------------------------------------------
 
-local LIST_TOP, ROW_H, FOOT_H = 120, 76, 72
+local FOOT_H = 72
+local render_browser, draw_spinner
+do
+local GAP = 20
+local GRID_TOP, HOME_TOP = 336, 200
+local HERO_Y, HERO_H = 84, 240
+
+local KIND_LABEL = { dir = "ПАПКА", video = "ВИДЕО", audio = "МУЗЫКА", image = "ФОТО", other = "ФАЙЛ" }
+
+local function grid_cols() return math.max(3, math.floor((W - 96 + GAP) / 240)) end
+local function card_w() local c = grid_cols(); return math.floor((W - 96 - GAP * (c - 1)) / c) end
+local function card_th() return round(card_w() * 9 / 16) end
+
+-- Содержимое папки для карточки: счётчики и картинка-обложка
+-- (poster/cover/folder.jpg, иначе первое видео, фото или трек)
+local function dir_info(path, shallow)
+    local c = dir_cache[path]
+    if c then return c end
+    c = { files = 0, dirs = 0, kinds = {} }
+    local best = {}
+    for _, n in ipairs(utils.readdir(path, "files") or {}) do
+        if n:sub(1, 1) ~= "." then
+            local base, ext = n:match("^(.*)%.([^%./]+)$")
+            local k = ext and EXT[ext:lower()]
+            if k == "image" and COVER_NAMES[lower(base)] then
+                c.cover = n
+            elseif k then
+                c.files = c.files + 1
+                c.kinds[k] = (c.kinds[k] or 0) + 1
+                local key = sort_key(n)
+                if not best[k] or key < best[k][1] then best[k] = { key, n } end
+            end
+        end
+    end
+    local subs = {}
+    for _, n in ipairs(utils.readdir(path, "dirs") or {}) do
+        if n:sub(1, 1) ~= "." and not SKIP[n] then c.dirs = c.dirs + 1; subs[#subs + 1] = n end
+    end
+    local pick = c.cover or (best.video and best.video[2]) or (best.image and best.image[2]) or (best.audio and best.audio[2])
+    if pick then
+        local p = join(path, pick)
+        local fi = utils.file_info(p)
+        c.src = { path = p, kind = kind_of(p), size = fi and fi.size, mtime = fi and fi.mtime }
+    elseif not shallow and #subs > 0 then
+        -- папка из одних подпапок (сезоны, альбомы): обложка первой подпапки
+        table.sort(subs, function(x, y) return sort_key(x) < sort_key(y) end)
+        for i = 1, math.min(#subs, 4) do
+            local sc = dir_info(join(path, subs[i]), true)
+            if sc.src then c.src = sc.src; break end
+        end
+    end
+    dir_cache[path] = c
+    return c
+end
+
+local function dir_summary(c)
+    local p = {}
+    if c.dirs > 0 then p[#p + 1] = c.dirs .. " " .. plural(c.dirs, "папка", "папки", "папок") end
+    if c.kinds.video then p[#p + 1] = c.kinds.video .. " видео" end
+    if c.kinds.audio then p[#p + 1] = c.kinds.audio .. " " .. plural(c.kinds.audio, "трек", "трека", "треков") end
+    if c.kinds.image then p[#p + 1] = c.kinds.image .. " фото" end
+    if #p == 0 then return "Нет медиафайлов" end
+    return table.concat(p, " · ")
+end
+
+local function fmt_dur(t)
+    if not t then return nil end
+    t = math.floor(t + 0.5)
+    local h, m = math.floor(t / 3600), math.floor(t / 60) % 60
+    if h > 0 then return h .. " ч " .. m .. " мин" end
+    if m > 0 then return m .. " мин" end
+    return t .. " с"
+end
+
+local function res_label(w, h)
+    if not w or not h then return nil end
+    if w >= 3800 or h >= 2100 then return "4K" end
+    if w >= 2500 or h >= 1400 then return "1440p" end
+    if w >= 1900 or h >= 1000 then return "1080p" end
+    if w >= 1200 or h >= 700 then return "720p" end
+    return "SD"
+end
+
+-- Источник картинки для элемента (файл или обложка папки)
+local function src_of(it)
+    if not it or it.wifi or it.root then return nil end
+    if it.is_dir then return dir_info(it.path).src end
+    if it.kind == "other" then return nil end
+    return it
+end
+
+local function ambient_for(it)
+    if not it then return C.accent end
+    local src = src_of(it)
+    if src then
+        local file, st, pw, ph = thumb_file(src, card_w(), card_th(), "card12", false)
+        if st == "ready" then
+            local c = thumb_color(file, pw, ph)
+            if c then return c end
+        end
+    end
+    if it.is_dir and not it.root then return C.accent end
+    return kind_color(it.icon or it.kind)
+end
+
+---------------------------------------------------------------------------
+-- Раскладка: где стоит каждый элемент, ряды для навигации крестовиной
+---------------------------------------------------------------------------
+
+local function compute_layout()
+    local L = { cells = {}, rows = {}, rowpad = {}, labels = {}, notes = {} }
+    local cols, cw, th = grid_cols(), card_w(), card_th()
+    local y, pad = 0, 0
+    local function add_grid(first, last, h, gap)
+        local row = {}
+        for i = first, last do
+            row[#row + 1] = i
+            if #row == cols or i == last then
+                local r = #L.rows + 1
+                L.rows[r], L.rowpad[r] = row, pad
+                for ri, idx in ipairs(row) do
+                    L.cells[idx] = { x = 48 + (ri - 1) * (cw + GAP), y = y, w = cw, h = h, r = r, ri = ri }
+                end
+                pad = 0
+                y = y + h
+                if i ~= last then y = y + gap end
+                row = {}
+            end
+        end
+    end
+    if B.path then
+        L.top = GRID_TOP
+        add_grid(1, #B.items, th + 58, 18)
+    else
+        L.top = HOME_TOP
+        local n_cont, has_drive = 0, false
+        for _, it in ipairs(B.items) do
+            if it.cont then n_cont = n_cont + 1 end
+            if it.drive then has_drive = true end
+        end
+        if n_cont > 0 then
+            L.labels[#L.labels + 1] = { y = y, text = "Продолжить просмотр" }
+            y, pad = y + 38, 38
+            add_grid(1, n_cont, th + 58, 18)
+            y = y + 24
+        end
+        L.labels[#L.labels + 1] = { y = y, text = "Медиатека" }
+        y, pad = y + 38, 38
+        if not has_drive then
+            L.notes[#L.notes + 1] = { y = y, h = 64 }
+            y, pad = y + 80, pad + 80
+        end
+        add_grid(n_cont + 1, #B.items, n_cont > 0 and 108 or 136, 16)
+    end
+    L.bottom = H - FOOT_H - 8
+    L.height = y
+    return L
+end
+
+local function ensure_visible(L)
+    local key = (B.path or "") .. "|" .. tostring(B.screen)
+    if B.scroll_key ~= key then B.scroll, B.scroll_key = 0, key end
+    local c = L.cells[B.cursor]
+    local vh = L.bottom - L.top
+    local s = B.scroll or 0
+    if c then
+        local top = c.y - (L.rowpad[c.r] or 0)
+        if top < s then s = top end
+        if c.y + c.h > s + vh then s = c.y + c.h - vh end
+    end
+    B.scroll = clamp(s, 0, math.max(0, L.height - vh))
+end
+
+nav = function(dir)
+    if #B.items == 0 then return end
+    local L = compute_layout()
+    local c = L.cells[B.cursor]
+    if not c then B.cursor = 1; request_render(); return end
+    local target
+    if dir == "left" or dir == "right" then
+        target = L.rows[c.r][c.ri + (dir == "left" and -1 or 1)]
+    else
+        local row = L.rows[c.r + (dir == "up" and -1 or 1)]
+        if row then
+            local cx, best = c.x + c.w / 2, nil
+            for _, i in ipairs(row) do
+                local d = math.abs(L.cells[i].x + L.cells[i].w / 2 - cx)
+                if not best or d < best then best, target = d, i end
+            end
+        end
+    end
+    if target and target ~= B.cursor then
+        B.cursor = target
+        request_render()
+    end
+end
+
+nav_jump = function(d)
+    if #B.items == 0 then return end
+    if d == "first" then B.cursor = 1 elseif d == "last" then B.cursor = #B.items
+    else for _ = 1, 2 do nav(d) end end
+    request_render()
+end
+
+---------------------------------------------------------------------------
+-- Рендер: браузер
+---------------------------------------------------------------------------
 
 local function crumb_text()
     if B.screen or not B.path then return "DECK PLAYER" end
@@ -1291,72 +1726,261 @@ local function title_text()
     return basename(B.path)
 end
 
+local function draw_logo(a, x, y, s)
+    local r = s * 0.3
+    local d = rrect(x, y, s, s, r)
+    a:shape(d, C.accent, 0)
+    a:shape(circle(x + s, y + s, s * 0.9), C.violet, 0x20, "\\blur" .. round(s * 0.35) .. "\\clip(" .. d .. ")")
+    icon(a, "play", x + s / 2 + s * 0.04, y + s / 2, s * 0.5, C.white, 0)
+end
+
 local function draw_header(a)
-    a:shape(rrect(48, 30, 48, 48, 14), C.accent, 0, "\\blur0.6")
-    icon(a, "play", 74, 54, 24, C.white, 0)
-    local tx = 116
+    draw_logo(a, 48, 26, 44)
+    local tx = 108
     local maxw = W - tx - 220
     local crumb = crumb_text()
-    if text_width(crumb, 15) > maxw then
+    if text_width(crumb, 14) > maxw then
         -- обрезаем слева, чтобы было видно текущий уровень
         local chars = {}
-        for c in utf8_iter(crumb) do chars[#chars + 1] = c end
-        local s, w = "", text_width("… ", 15)
+        for ch in utf8_iter(crumb) do chars[#chars + 1] = ch end
+        local s, w = "", text_width("… ", 14)
         for i = #chars, 1, -1 do
-            local cw = char_w(chars[i]) * 15
+            local cw = char_w(chars[i]) * 14
             if w + cw > maxw then break end
             s = chars[i] .. s; w = w + cw
         end
         crumb = "… " .. s
     end
-    a:text(tx, 40, crumb, 15, C.muted, { bold = true })
-    a:text(tx, 68, fit(title_text(), 30, maxw), 30, C.text, { bold = true })
+    a:text(tx, 36, crumb, 14, C.muted, { bold = true, sp = 0.6 })
+    a:text(tx, 62, fit(title_text(), 24, maxw), 24, C.text, { bold = true })
     if B.path or B.screen then
-        add_hit(40, 20, tx + 260, 90, function() if B.screen then B.close_screen() else go_back() end end)
+        add_hit(40, 16, tx + 260, 84, function() if B.screen then B.close_screen() else go_back() end end)
     end
     draw_status(a, 46)
 end
 
-local function draw_footer(a, it)
-    local y = H - FOOT_H / 2
-    a:shape(rrect(48, H - FOOT_H, W - 96, 1, 0), C.faint, 0x20)
-    local open_label = "Открыть"
-    if it and not it.is_dir and not it.wifi then open_label = (it.kind == "image") and "Смотреть" or "Играть" end
-    local list = {}
-    if it then list[#list + 1] = { "A", open_label, activate } end
-    list[#list + 1] = { "B", B.path and "Назад" or "Выход", browser_back }
-    if B.path then
-        list[#list + 1] = { "X", "Играть всё", function() play_folder(false) end }
-        list[#list + 1] = { "Y", "Сорт.: " .. SORTS[state.sort], function()
-            state.sort = state.sort % #SORTS + 1; reload_keep_focus()
-        end }
-        list[#list + 1] = { "VIEW", "Все файлы: " .. (state.show_all and "вкл" or "выкл"), function()
-            state.show_all = not state.show_all; reload_keep_focus()
-        end }
+local MONTHS = { "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря" }
+local WDAYS = { "Воскресенье", "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота" }
+
+local function draw_home_header(a)
+    draw_logo(a, 48, 26, 44)
+    a:text(108, 48, "Deck Player", 22, C.text, { bold = true })
+    draw_status(a, 46)
+    local t = os.date("*t")
+    local hr = t.hour
+    local greet = (hr < 5 and "Доброй ночи") or (hr < 12 and "Доброе утро") or (hr < 18 and "Добрый день")
+        or (hr < 23 and "Добрый вечер") or "Доброй ночи"
+    a:text(48, 130, greet, 42, C.text, { bold = true })
+    local drives = {}
+    for _, it in ipairs(B.items) do if it.drive then drives[#drives + 1] = it.title end end
+    local sub = WDAYS[t.wday] .. ", " .. t.day .. " " .. MONTHS[t.month]
+    local status, scol
+    if #drives > 0 then
+        status = (#drives == 1 and "Подключено: " or "Подключены: ") .. table.concat(drives, ", ")
+        scol = C.ok
+    else
+        status, scol = "Флешка не подключена", C.muted
     end
+    a:text(48, 172, sub, 19, C.text2)
+    local sx = 48 + text_width(sub, 19) + 22
+    a:shape(circle(sx, 172, 4.5), scol, 0)
+    a:text(sx + 14, 172, fit(status, 19, W - sx - 80), 19, scol, { bold = #drives > 0 })
+end
+
+local function draw_footer(a, list)
+    local y = H - FOOT_H / 2
     draw_hints(a, 48, y, list)
-    if #B.items > 0 then
+    if B.path and #B.items > 0 then
         a:text(W - 48, y, B.cursor .. " / " .. #B.items, 18, C.muted, { an = 6, bold = true })
     end
+end
+
+-- Кнопка-«таблетка» с глифом кнопки геймпада
+local function draw_pill(a, x, y, btn, label, primary, fn)
+    local fs, h = 18, 44
+    local w = 12 + 26 + 10 + text_width(label, fs) + 22
+    if primary then
+        a:shape(rrect(x, y - h / 2, w, h, h / 2), C.white, 0)
+    else
+        a:shape(rrect(x, y - h / 2, w, h, h / 2), C.white, 0xD4)
+    end
+    a:shape(circle(x + 25, y, 13), primary and C.bg or C.text, 0)
+    a:text(x + 25, y + 1, btn, 15, primary and C.white or C.bg, { an = 5, bold = true })
+    a:text(x + 48, y, label, fs, primary and C.bg or C.text, { bold = true })
+    if fn then add_hit(x, y - h / 2, x + w, y + h / 2, fn) end
+    return x + w
 end
 
 local function item_sub(it)
     if it.wifi then
         if R.url then return "Включён · " .. R.url, C.wifi end
-        return "Передать файлы с компьютера по сети", C.muted
+        return "Файлы с компьютера", C.muted
     end
-    if it.sub then return it.sub, C.muted end
-    local date = it.mtime and os.date("%d.%m.%Y", it.mtime) or ""
-    if it.is_dir then return "Папка" .. (date ~= "" and (" · " .. date) or ""), C.muted end
-    local size = fmt_size(it.size)
+    return it.sub or "", C.muted
+end
+
+-- Подпись под карточкой: прогресс, длительность, исполнитель, формат
+local function card_sub(it)
+    if it.is_dir then return dir_summary(dir_info(it.path)), C.muted end
     local pr = state.progress[it.path]
-    if pr and pr.pos then
-        local s = "Продолжить с " .. fmt_time(pr.pos)
-        if pr.dur then s = s .. " из " .. fmt_time(pr.dur) end
-        return s .. " · " .. size, C.accent
+    if pr and pr.pos and pr.dur and pr.dur > 0 then return "Осталось " .. fmt_dur(pr.dur - pr.pos), C.accent end
+    if state.watched[it.path] then return "Просмотрено", C.ok, true end
+    local m = get_meta(it)
+    local parts = {}
+    if m and m.dur and m.dur > 0 and it.kind ~= "image" then
+        parts[#parts + 1] = it.kind == "audio" and fmt_time(m.dur) or fmt_dur(m.dur)
     end
-    if state.watched[it.path] then return "Просмотрено · " .. size, C.ok end
-    return size .. (date ~= "" and (" · " .. date) or ""), C.muted
+    if it.kind == "audio" and m and m.artist then parts[#parts + 1] = m.artist end
+    if it.kind == "image" and m and m.w then parts[#parts + 1] = m.w .. "×" .. m.h end
+    if #parts == 0 and it.size then parts[#parts + 1] = fmt_size(it.size) end
+    if it.ext then parts[#parts + 1] = it.ext:upper() end
+    return table.concat(parts, " · "), C.muted
+end
+
+local function select_ring(a, x, y, w, h, r, amb)
+    a:shape(rrect(x - 10, y - 6, w + 20, h + 20, r + 10), amb, 0x70, "\\blur18")
+    a:shape(rrect(x - 4, y - 4, w + 8, h + 8, r + 4), C.white, 0)
+end
+
+local function draw_card(a, it, idx, x, y, w, sel, slot, amb)
+    local th = round(w * 9 / 16)
+    local kc = kind_color(it.kind)
+    if sel then select_ring(a, x, y, w, th, 12, amb) end
+    local d = rrect(x, y, w, th, 12)
+    a:shape(d, "#161D28", 0)
+    a:shape(circle(x + w * 0.85, y + th * 0.05, w * 0.55), kc, sel and 0x98 or 0xB8, "\\blur34\\clip(" .. d .. ")")
+    icon(a, it.kind, x + w / 2, y + th / 2, 40, kc, 0)
+    local src = src_of(it)
+    if src then
+        local file, st, pw, ph = thumb_file(src, w, th, "card12", true)
+        if st == "ready" then thumb_show(slot, file, x, y, pw, ph) end
+    end
+    local pr = state.progress[it.path]
+    local ty = y + th + 24
+    if pr and pr.pos and pr.dur and pr.dur > 0 then
+        a:shape(rrect(x + 2, y + th + 7, w - 4, 4, 2), C.white, 0xC8)
+        a:shape(rrect(x + 2, y + th + 7, math.max(4, (w - 4) * clamp(pr.pos / pr.dur, 0, 1)), 4, 2), C.accent, 0)
+        ty = ty + 6
+    end
+    local tx, maxw = x + 2, w - 4
+    if it.is_dir then
+        icon(a, "dir", x + 10, ty, 16, sel and C.text or C.dir, 0)
+        tx, maxw = x + 24, w - 26
+    end
+    local title = it.title
+    if it.kind == "audio" then
+        local m = get_meta(it)
+        if m and m.title then title = m.title end
+    end
+    a:text(tx, ty, fit(title, 18, maxw), 18, sel and C.text or C.text2, { bold = true })
+    local sub, scol, check = card_sub(it)
+    local sx = x + 2
+    if check then
+        icon(a, "check", x + 9, ty + 23, 13, C.ok, 0)
+        sx = x + 22
+    end
+    a:text(sx, ty + 23, fit(sub, 15, x + w - sx), 15, scol, { bold = scol ~= C.muted })
+    add_hit(x - 6, y - 6, x + w + 6, y + th + 58, function()
+        if B.cursor == idx then activate() else B.cursor = idx; request_render() end
+    end)
+end
+
+local function draw_tile(a, it, idx, x, y, w, h, sel, amb)
+    local kc = kind_color(it.icon or it.kind)
+    if sel then select_ring(a, x, y, w, h, 16, amb) end
+    local d = rrect(x, y, w, h, 16)
+    a:shape(d, "#151B25", 0)
+    a:shape(circle(x + w * 0.95, y + h * 0.1, w * 0.62), kc, sel and 0x70 or 0x9C, "\\blur40\\clip(" .. d .. ")")
+    a:shape(circle(x + 36, y + 36, 21), kc, 0xA8)
+    icon(a, it.icon or it.kind, x + 36, y + 36, 24, kc, 0)
+    if it.wifi and R.running then
+        a:shape(rrect(x + w - 60, y + 22, 46, 24, 12), C.wifi, 0x30)
+        a:text(x + w - 37, y + 35, "ВКЛ", 13, C.bg, { an = 5, bold = true })
+    end
+    a:text(x + 18, y + h - 42, fit(it.title, 19, w - 30), 19, C.text, { bold = true })
+    local sub, scol = item_sub(it)
+    a:text(x + 18, y + h - 18, fit(sub, 14, w - 30), 14, scol == C.muted and C.text2 or scol, { alpha = scol == C.muted and 0x40 or 0 })
+    add_hit(x - 6, y - 6, x + w + 6, y + h + 6, function()
+        if B.cursor == idx then activate() else B.cursor = idx; request_render() end
+    end)
+end
+
+-- Большая шапка над сеткой: выбранный файл крупно, его кадр на фоне
+local function draw_hero(a, it)
+    if not it then return end
+    local kc = kind_color(it.kind)
+    local hx = round(W * 0.4)
+    local hw = W - hx
+    local src = src_of(it)
+    local shown = false
+    if src and not thumbs.plain then
+        local file, st, pw, ph = thumb_file(src, hw, HERO_H, "hero2", true, true)
+        if st == "ready" then thumb_show(1, file, hx, HERO_Y, pw, ph); shown = true end
+    end
+    if not shown then
+        a:shape(circle(hx + hw * 0.62, HERO_Y + HERO_H * 0.5, 150), kc, 0xD8, "\\blur70")
+        icon(a, it.kind, hx + hw * 0.62, HERO_Y + HERO_H * 0.5, 120, kc, 0xB8)
+    end
+
+    local x, maxw = 48, hx - 40
+    local y = 118
+    local eyebrow = KIND_LABEL[it.kind] or "ФАЙЛ"
+    if it.ext then eyebrow = eyebrow .. "  ·  " .. it.ext:upper() end
+    a:shape(circle(x + 5, y, 5), kc, 0)
+    a:text(x + 18, y, eyebrow, 14, kc, { bold = true, sp = 1.5 })
+    y = y + 42
+    local m = (not it.is_dir) and get_meta(it) or nil
+    local title = it.title
+    if it.kind == "audio" and m and m.title then title = m.title end
+    local lines = wrap2(title, 36, maxw)
+    for _, line in ipairs(lines) do
+        a:text(x, y, line, 36, C.text, { bold = true })
+        y = y + 42
+    end
+    local parts, pill = {}, nil
+    if it.is_dir then
+        parts[1] = dir_summary(dir_info(it.path))
+    else
+        if m then
+            if it.kind == "audio" then
+                if m.artist then parts[#parts + 1] = m.artist end
+                if m.album then parts[#parts + 1] = m.album end
+            end
+            if m.dur and m.dur > 0 and it.kind ~= "image" then
+                parts[#parts + 1] = it.kind == "audio" and fmt_time(m.dur) or fmt_dur(m.dur)
+            end
+            if it.kind == "video" then pill = res_label(m.w, m.h)
+            elseif it.kind == "image" and m.w then parts[#parts + 1] = m.w .. "×" .. m.h end
+        end
+        parts[#parts + 1] = fmt_size(it.size)
+    end
+    if it.mtime then parts[#parts + 1] = os.date("%d.%m.%Y", it.mtime) end
+    local my, mx = y - 2, x
+    if pill then
+        local pw = text_width(pill, 14) + 18
+        a:shape(rrect(mx, my - 12, pw, 24, 6), C.text, 0x10)
+        a:shape(rrect(mx + 1.5, my - 10.5, pw - 3, 21, 4.5), C.bg, 0x10)
+        a:text(mx + pw / 2, my + 1, pill, 14, C.text, { an = 5, bold = true })
+        mx = mx + pw + 14
+    end
+    a:text(mx, my, fit(table.concat(parts, "  ·  "), 18, maxw - (mx - x)), 18, C.text2)
+    y = my + 34
+    local pr = state.progress[it.path]
+    if #lines == 1 then
+        if pr and pr.pos and pr.dur and pr.dur > 0 then
+            local bw = 200
+            a:shape(rrect(x, y - 3, bw, 6, 3), C.white, 0xC8)
+            a:shape(rrect(x, y - 3, math.max(6, bw * clamp(pr.pos / pr.dur, 0, 1)), 6, 3), C.accent, 0)
+            a:text(x + bw + 14, y, "Осталось " .. fmt_dur(pr.dur - pr.pos), 16, C.accent, { bold = true })
+        elseif state.watched[it.path] then
+            icon(a, "check", x + 8, y, 15, C.ok, 0)
+            a:text(x + 24, y, "Просмотрено", 16, C.ok, { bold = true })
+        end
+    end
+    local label = (it.is_dir and "Открыть") or (pr and "Продолжить") or (it.kind == "image" and "Смотреть")
+        or (it.kind == "audio" and "Слушать") or "Смотреть"
+    local bx = draw_pill(a, x, 300, "A", label, true, activate)
+    draw_pill(a, bx + 14, 300, "X", "Всё подряд", false, function() play_folder(false) end)
 end
 
 local function draw_empty(a, kind, title, sub)
@@ -1367,7 +1991,7 @@ local function draw_empty(a, kind, title, sub)
     a:text(W / 2, cy + 104, sub, 19, C.muted, { an = 5 })
 end
 
-local function draw_spinner(a, cx, cy)
+draw_spinner = function(a, cx, cy)
     local t = now()
     for i = 0, 7 do
         local ang = i / 8 * math.pi * 2
@@ -1378,37 +2002,39 @@ local function draw_spinner(a, cx, cy)
 end
 
 local function render_wifi(a)
-    draw_bg(a)
+    draw_bg(a, C.wifi)
     draw_header(a)
-    local x0, y0, cw, ch = 40, 116, W - 80, 268
-    a:shape(rrect(x0, y0, cw, ch, 24), C.wifi, 0xA0, "\\blur18")
-    a:shape(rrect(x0, y0, cw, ch, 24), "#0F1820", 0)
-    a:shape(rrect(x0 + 1, y0 + 1, cw - 2, ch - 2, 23), C.wifi, 0xEC)
+    local x0, y0, cw, ch = 48, 112, W - 96, 268
+    local d = rrect(x0, y0, cw, ch, 24)
+    a:shape(d, C.wifi, 0xB0, "\\blur22")
+    a:shape(d, "#0E161E", 0)
+    a:shape(circle(x0 + 120, y0 + ch / 2, 300), C.wifi, 0xA8, "\\blur80\\clip(" .. d .. ")")
+    a:shape(circle(x0 + cw, y0 + ch, 260), C.violet, 0xC0, "\\blur80\\clip(" .. d .. ")")
     local icx, icy = x0 + 120, y0 + ch / 2
-    a:shape(circle(icx, icy, 70), C.wifi, 0xD4)
-    icon(a, "wifi", icx, icy, 78, C.wifi, 0)
+    a:shape(circle(icx, icy, 70), C.wifi, 0xC8)
+    icon(a, "wifi", icx, icy, 78, C.white, 0)
     local tx = x0 + 230
     local maxw = x0 + cw - tx - 32
     if R.url then
         a:text(tx, y0 + 52, "Откройте в браузере на Mac или ПК:", 20, C.text2)
         a:text(tx, y0 + 104, fit(R.url, 48, maxw), 48, C.text, { bold = true })
         if R.host then a:text(tx, y0 + 152, fit("или  " .. R.host, 20, maxw), 20, C.wifi, { bold = true }) end
-        a:text(tx, y0 + 198, "Компьютер и Steam Deck должны быть в одной Wi-Fi сети", 17, C.muted)
+        a:text(tx, y0 + 198, "Компьютер и Steam Deck должны быть в одной Wi-Fi сети", 17, C.text2, { alpha = 0x40 })
         a:text(tx, y0 + 226, fit("Файлы сохраняются в ~/Videos/Deck Player"
-            .. (R.free and ("  ·  свободно " .. fmt_size(R.free)) or ""), 17, maxw), 17, C.muted)
+            .. (R.free and ("  ·  свободно " .. fmt_size(R.free)) or ""), 17, maxw), 17, C.text2, { alpha = 0x40 })
     elseif R.running then
         draw_spinner(a, tx + 24, y0 + ch / 2)
         a:text(tx + 64, y0 + ch / 2, "Включаю приём…", 26, C.text, { bold = true })
     else
         a:text(tx, y0 + ch / 2 - 22, R.error and "Не удалось включить приём" or "Приём выключен", 32, C.text, { bold = true })
-        a:text(tx, y0 + ch / 2 + 22, fit(R.error or "Нажмите Y, чтобы включить", 19, maxw), 19, C.muted)
+        a:text(tx, y0 + ch / 2 + 22, fit(R.error or "Нажмите Y, чтобы включить", 19, maxw), 19, C.text2)
     end
 
     local y = y0 + ch + 44
     if R.current then
         local c = R.current
         local frac = c.total > 0 and clamp(c.done / c.total, 0, 1) or 0
-        a:text(48, y, "ПРИНИМАЮ", 15, C.muted, { bold = true })
+        a:text(48, y, "ПРИНИМАЮ", 14, C.wifi, { bold = true, sp = 1.5 })
         a:text(48, y + 34, fit(c.name, 24, W - 96 - 260), 24, C.text, { bold = true })
         a:text(W - 48, y + 34, string.format("%d%%  ·  %s/с", math.floor(frac * 100), fmt_size(c.speed)), 19, C.text2,
             { an = 6, bold = true })
@@ -1417,11 +2043,12 @@ local function render_wifi(a)
         a:text(48, y + 88, fmt_size(c.done) .. " из " .. fmt_size(c.total), 16, C.muted)
         y = y + 128
     elseif R.url then
-        a:text(48, y + 4, "Ожидание файлов…", 20, C.muted, { bold = true })
+        draw_spinner(a, 66, y + 4)
+        a:text(100, y + 4, "Ожидание файлов…", 20, C.text2, { bold = true })
         y = y + 52
     end
     if #R.recent > 0 then
-        a:text(48, y, "ПОЛУЧЕНО", 15, C.muted, { bold = true })
+        a:text(48, y, "ПОЛУЧЕНО", 14, C.muted, { bold = true, sp = 1.5 })
         y = y + 36
         local rows = math.max(0, math.floor((H - FOOT_H - 12 - y) / 38) + 1)
         for i = 1, math.min(rows, #R.recent) do
@@ -1434,7 +2061,6 @@ local function render_wifi(a)
         end
     end
 
-    a:shape(rrect(48, H - FOOT_H, W - 96, 1, 0), C.faint, 0x20)
     draw_hints(a, 48, H - FOOT_H / 2, {
         { "A", "Открыть принятые", function() B.open_received() end },
         { "Y", R.running and "Выключить приём" or "Включить приём", toggle_receiver },
@@ -1442,128 +2068,91 @@ local function render_wifi(a)
     })
 end
 
-local function render_browser(a)
+render_browser = function(a)
     if B.screen == "wifi" then render_wifi(a); return end
-    draw_bg(a)
-    draw_header(a)
-
     local items = B.items
-    local list_top = LIST_TOP
-    local has_drive = false
-    for _, it in ipairs(items) do if it.drive then has_drive = true; break end end
+    local focus = items[B.cursor]
+    local amb = ambient_for(focus)
+    draw_bg(a, amb)
 
-    if not B.path and not has_drive then
-        if #items == 0 then
-            draw_empty(a, "drive", "Вставьте флешку или карту microSD",
-                "Накопитель появится здесь автоматически")
-            draw_footer(a, nil)
+    if B.path then
+        draw_header(a)
+        local foot = {
+            { "B", "Назад", browser_back },
+            { "Y", "Сорт.: " .. SORTS[state.sort], function() state.sort = state.sort % #SORTS + 1; reload_keep_focus() end },
+            { "VIEW", "Все файлы: " .. (state.show_all and "вкл" or "выкл"), function()
+                state.show_all = not state.show_all; reload_keep_focus()
+            end },
+        }
+        if B.error then
+            draw_empty(a, "other", "Не удалось открыть папку", tostring(B.error))
+            draw_footer(a, foot)
+            return
+        elseif #items == 0 then
+            draw_empty(a, "dir", "Здесь нет медиафайлов",
+                state.show_all and "Папка пуста" or "Нажмите View, чтобы показать все файлы")
+            draw_footer(a, foot)
             return
         end
-        -- баннер «нет флешки» над внутренними папками
-        a:shape(rrect(40, list_top, W - 80, 92, 18), C.accent, 0xE4)
-        a:shape(circle(96, list_top + 46, 28), C.accent, 0xB0)
-        icon(a, "drive", 96, list_top + 46, 34, C.accent, 0)
-        a:text(144, list_top + 34, "Флешка не найдена", 24, C.text, { bold = true })
-        a:text(144, list_top + 62, "Вставьте USB-накопитель или microSD — список обновится сам", 17, C.text2)
-        list_top = list_top + 110
-    elseif B.error then
-        draw_empty(a, "other", "Не удалось открыть папку", tostring(B.error))
-        draw_footer(a, nil)
-        return
-    elseif #items == 0 then
-        draw_empty(a, "dir", "Здесь нет медиафайлов",
-            state.show_all and "Папка пуста" or "Нажмите View, чтобы показать все файлы")
-        draw_footer(a, nil)
-        return
+        draw_hero(a, focus)
+        draw_footer(a, foot)
+    else
+        draw_home_header(a)
+        draw_footer(a, {
+            { "A", "Открыть", activate },
+            { "B", "Выход", browser_back },
+        })
     end
 
-    local bottom = H - FOOT_H - 8
-    local rows = math.max(1, math.floor((bottom - list_top) / ROW_H))
-    if B.center then
-        B.top = B.cursor - math.floor(rows / 2)
-        B.center = false
+    local L = compute_layout()
+    ensure_visible(L)
+    local s, vh = B.scroll, L.bottom - L.top
+    local function visible(y, h) return y >= s - 1 and y + h <= s + vh + 1 end
+    for _, lb in ipairs(L.labels) do
+        if visible(lb.y, 30) then a:text(48, L.top + lb.y - s + 14, lb.text, 21, C.text, { bold = true }) end
     end
-    if B.cursor < B.top then B.top = B.cursor end
-    if B.cursor >= B.top + rows then B.top = B.cursor - rows + 1 end
-    B.top = clamp(B.top, 1, math.max(1, #items - rows + 1))
-
-    local rx, rw, rh = 40, W - 80 - 16, ROW_H - 8
-    local slot = 0
-    for i = B.top, math.min(#items, B.top + rows - 1) do
-        local it = items[i]
-        local y = list_top + (i - B.top) * ROW_H
-        local sel = i == B.cursor
-        local kc = kind_color(it.kind)
-        if sel then
-            a:shape(rrect(rx, y, rw, rh, 16), C.accent, 0xA8, "\\blur14")
-            a:shape(rrect(rx, y, rw, rh, 16), C.row_sel, 0)
-            a:shape(rrect(rx + 1, y + 1, rw - 2, rh - 2, 15), C.accent, 0xD0)
+    for _, nt in ipairs(L.notes) do
+        if visible(nt.y, nt.h) then
+            local y = L.top + nt.y - s
+            local d = rrect(48, y, W - 96, nt.h, 16)
+            a:shape(d, "#141B26", 0)
+            a:shape(circle(140, y + nt.h, 260), C.accent, 0xB0, "\\blur60\\clip(" .. d .. ")")
+            icon(a, "drive", 88, y + nt.h / 2, 30, C.accent, 0)
+            a:text(122, y + nt.h / 2 - 11, "Флешка не найдена", 19, C.text, { bold = true })
+            a:text(122, y + nt.h / 2 + 13, "Вставьте USB-накопитель или microSD: он появится здесь сам", 15, C.text2)
         end
-        -- плитка/миниатюра
-        local tw, th = 96, 54
-        local tx, ty = rx + 14, y + (rh - th) / 2 - 1
-        a:shape(rrect(tx, ty, tw, th, 10), kc, sel and 0xB4 or 0xD0)
-        slot = slot + 1
-        local has_thumb = false
-        if it.kind == "video" or it.kind == "image" or it.kind == "audio" then
-            has_thumb = thumb_request(slot, it, tx, ty, tw, th)
-        end
-        if not has_thumb then icon(a, it.kind, tx + tw / 2, ty + th / 2, 28, kc, 0) end
-        local pr = state.progress[it.path]
-        if pr and pr.pos and pr.dur and pr.dur > 0 then
-            a:shape(rrect(tx, ty + th + 3, tw, 4, 2), C.white, 0xC0)
-            a:shape(rrect(tx, ty + th + 3, math.max(4, tw * clamp(pr.pos / pr.dur, 0, 1)), 4, 2), C.accent, 0)
-        end
-        -- текст
-        local nx = tx + tw + 20
-        local right_w = it.ext and (text_width(it.ext:upper(), 14) + 40) or 40
-        local maxw = rx + rw - nx - right_w - 20
-        a:text(nx, y + rh / 2 - 12, fit(it.title, 24, maxw), 24, sel and C.text or C.text2, { bold = sel })
-        local sub, sub_col = item_sub(it)
-        a:text(nx, y + rh / 2 + 15, fit(sub, 16, maxw), 16, sub_col, { bold = sub_col ~= C.muted })
-        -- правая часть
-        local ex = rx + rw - 20
-        if it.wifi then
-            if R.running then
-                a:shape(rrect(ex - 52, y + rh / 2 - 13, 52, 26, 8), C.wifi, 0xC0)
-                a:text(ex - 26, y + rh / 2 + 1, "ВКЛ", 14, C.wifi, { an = 5, bold = true })
-            end
-        elseif it.is_dir then
-            icon(a, "chevron", ex - 8, y + rh / 2, 22, sel and C.text or C.muted, 0)
-        elseif it.ext then
-            local bt = it.ext:upper()
-            local bw = text_width(bt, 14) + 20
-            local bx = ex - bw
-            a:shape(rrect(bx, y + rh / 2 - 13, bw, 26, 8), kc, 0xC8)
-            a:text(bx + bw / 2, y + rh / 2 + 1, bt, 14, kc, { an = 5, bold = true })
-            if state.watched[it.path] and not pr then
-                a:shape(circle(bx - 22, y + rh / 2, 12), C.ok, 0xB0)
-                icon(a, "check", bx - 22, y + rh / 2, 14, C.ok, 0)
+    end
+    local slot = 1
+    for i, it in ipairs(items) do
+        local c = L.cells[i]
+        if c and visible(c.y, c.h) then
+            local y = L.top + c.y - s
+            if B.path or it.cont then
+                slot = slot + 1
+                draw_card(a, it, i, c.x, y, c.w, i == B.cursor, slot, amb)
+            else
+                draw_tile(a, it, i, c.x, y, c.w, c.h, i == B.cursor, amb)
             end
         end
-        local idx = i
-        add_hit(rx, y, rx + rw, y + rh, function()
-            if B.cursor == idx then activate() else B.cursor = idx; request_render() end
-        end)
     end
-
-    -- полоса прокрутки
-    if #items > rows then
-        local track_h = rows * ROW_H - 8
-        local sx = W - 46
-        a:shape(rrect(sx, list_top, 4, track_h, 2), C.white, 0xE8)
-        local th = math.max(28, track_h * rows / #items)
-        local ty = list_top + (track_h - th) * (B.top - 1) / math.max(1, #items - rows)
+    -- индикатор прокрутки
+    if L.height > vh + 1 then
+        local sx = W - 26
+        a:shape(rrect(sx, L.top, 4, vh, 2), C.white, 0xE8)
+        local th = math.max(28, vh * vh / L.height)
+        local ty = L.top + (vh - th) * s / math.max(1, L.height - vh)
         a:shape(rrect(sx, ty, 4, th, 2), C.text, 0x60)
     end
-
-    draw_footer(a, items[B.cursor])
 end
+
+end -- рендер браузера
 
 ---------------------------------------------------------------------------
 -- Рендер: плеер
 ---------------------------------------------------------------------------
 
+local render_player
+do
 local function meta(key)
     local m = mp.get_property_native("metadata") or {}
     for k, v in pairs(m) do
@@ -1579,25 +2168,29 @@ local function player_title()
     return t
 end
 
-local function draw_progress(a, y, pos, dur)
+local function draw_progress(a, y, pos, dur, col)
+    col = col or C.accent
     local x1, x2 = 48, W - 48
     local w = x2 - x1
-    a:shape(rrect(x1, y - 3, w, 6, 3), C.white, 0xB8)
+    a:shape(rrect(x1, y - 4, w, 8, 4), C.white, 0xB8)
     local frac = (dur and dur > 0 and pos) and clamp(pos / dur, 0, 1) or 0
     local cache = mp.get_property_number("demuxer-cache-time")
     if cache and dur and dur > 0 and pos then
         local cf = clamp(cache / dur, frac, 1)
-        a:shape(rrect(x1, y - 3, w * cf, 6, 3), C.white, 0x90)
+        a:shape(rrect(x1, y - 4, w * cf, 8, 4), C.white, 0x98)
+    end
+    if frac > 0 then
+        a:shape(rrect(x1, y - 4, math.max(8, w * frac), 8, 4), col, 0x60, "\\blur6")
+        a:shape(rrect(x1, y - 4, math.max(8, w * frac), 8, 4), col, 0)
     end
     -- главы
     for _, ch in ipairs(mp.get_property_native("chapter-list") or {}) do
         if dur and dur > 0 and ch.time and ch.time > 0 then
-            a:shape(rrect(x1 + w * ch.time / dur - 1, y - 3, 2, 6, 0), C.bg, 0x40)
+            a:shape(rrect(x1 + w * ch.time / dur - 1.5, y - 4, 3, 8, 0), C.dark, 0x50)
         end
     end
-    if frac > 0 then a:shape(rrect(x1, y - 3, math.max(6, w * frac), 6, 3), C.accent, 0) end
-    a:shape(circle(x1 + w * frac, y, 12), C.accent, 0x90, "\\blur4")
-    a:shape(circle(x1 + w * frac, y, 8), C.white, 0)
+    a:shape(circle(x1 + w * frac, y, 14), col, 0x80, "\\blur5")
+    a:shape(circle(x1 + w * frac, y, 9), C.white, 0)
     if dur and dur > 0 then
         add_hit(x1 - 10, y - 24, x2 + 10, y + 24, function(mx)
             local f = clamp((mx - x1) / w, 0, 1)
@@ -1619,13 +2212,89 @@ local function playlist_label()
     return nil
 end
 
+local function next_path()
+    local pos = mp.get_property_number("playlist-pos", -1)
+    local count = mp.get_property_number("playlist-count", 0)
+    if pos < 0 or pos + 1 >= count then return nil end
+    return mp.get_property("playlist/" .. (pos + 1) .. "/filename")
+end
+
+-- Сколько секунд до конца, если пора показать карточку «Далее»
+upnext_left = function()
+    local dur, pos = cur.dur, cur.pos
+    if cur.kind ~= "video" or cur.loading or not dur or not pos or dur < 90 then return nil end
+    local left = dur - pos
+    if left > 30 or left < 0 or not next_path() then return nil end
+    return left
+end
+
+local function draw_upnext(a, left)
+    local np = next_path()
+    if not np then return end
+    local cw, ch = 430, 104
+    local x, y = W - 48 - cw, H - 150 - ch
+    a:shape(rrect(x, y, cw, ch, 18), C.dark, 0x30, "\\blur12")
+    a:shape(rrect(x, y, cw, ch, 18), "#121821", 0x14)
+    local tw, th = 160, 90
+    local tx, ty = x + 7, y + 7
+    a:shape(rrect(tx, ty, tw, th, 12), C.video, 0xC8)
+    icon(a, "video", tx + tw / 2, ty + th / 2, 30, C.video, 0)
+    local src = file_src(np)
+    if src then
+        local file, st, pw, ph = thumb_file(src, tw, th, "card12", true, true)
+        if st == "ready" then thumb_show(1, file, tx, ty, pw, ph) end
+    end
+    local lx = tx + tw + 16
+    local lw = x + cw - lx - 14
+    a:text(lx, y + 26, "ДАЛЕЕ  ·  ЧЕРЕЗ " .. math.ceil(left) .. " С", 13, C.accent, { bold = true, sp = 1.2 })
+    a:text(lx, y + 53, fit((basename(np):gsub("%.[^%.]+$", "")), 19, lw), 19, C.text, { bold = true })
+    local bw = draw_button(a, lx, y + 82, "RB")
+    a:text(lx + bw + 8, y + 82, "Включить сейчас", 15, C.text2)
+    add_hit(x, y, x + cw, y + ch, function() playlist_step(1) end)
+end
+
+local function draw_volume(a)
+    if now() > vol_until then return end
+    local v = mp.get_property_number("volume", 0)
+    local vmax = mp.get_property_number("volume-max", 150)
+    local x, y, w, h = W - 96, H / 2 - 130, 48, 232
+    a:shape(rrect(x, y, w, h, 24), C.dark, 0x30, "\\blur8")
+    a:shape(rrect(x, y, w, h, 24), "#121821", 0x14)
+    local ix, iy, iw, ih = x + 16, y + 18, 16, h - 74
+    a:shape(rrect(ix, iy, iw, ih, 8), C.white, 0xC8)
+    if v > 0 then
+        local fh = math.max(iw, ih * clamp(v / vmax, 0, 1))
+        a:shape(rrect(ix, iy + ih - fh, iw, fh, 8), v > 100 and C.sd or C.accent, 0)
+    end
+    local my = iy + ih * (1 - 100 / vmax)
+    a:shape(rrect(ix - 5, my - 1, iw + 10, 2, 1), C.white, 0x50)
+    a:text(x + w / 2, y + h - 38, tostring(round(v)), 18, C.text, { an = 5, bold = true })
+    a:text(x + w / 2, y + h - 18, "%", 13, C.muted, { an = 5, bold = true })
+end
+
+local function draw_seek_fx(a)
+    local age = now() - seek_fx.t
+    if age > 0.9 or seek_fx.total == 0 or cur.kind == "image" then return end
+    local fwd = seek_fx.total > 0
+    local cx, cy = fwd and W * 0.8 or W * 0.2, H / 2
+    a:shape(circle(cx, cy, 72), C.dark, 0x58, "\\blur10")
+    a:shape(circle(cx, cy, 72), C.white, 0xE6)
+    for k = 0, 1 do
+        local ox = (fwd and 1 or -1) * (k * 20 - 10)
+        icon(a, fwd and "chevron" or "chevron_l", cx + ox, cy - 14, 26, C.white, k == 0 and 0x60 or 0)
+    end
+    local sec = math.abs(seek_fx.total)
+    local label = (fwd and "+" or "−") .. (sec >= 60 and fmt_time(sec) or (sec .. " с"))
+    a:text(cx, cy + 26, label, 21, C.text, { an = 5, bold = true })
+end
+
 local function draw_info(a)
     local lines = {}
     local function add(k, v) if v and v ~= "" then lines[#lines + 1] = { k, tostring(v) } end end
     add("Файл", cur.path and basename(cur.path))
     local vw, vh = mp.get_property_number("video-params/w"), mp.get_property_number("video-params/h")
     local vcodec = mp.get_property("video-codec")
-    if vw and vh then
+    if vw and vh and cur.kind ~= "audio" then
         local fps = mp.get_property_number("container-fps")
         add("Видео", string.format("%s · %d×%d%s", (vcodec or ""):match("^[^%s]+") or "", vw, vh,
             fps and string.format(" · %.3g fps", fps) or ""))
@@ -1635,8 +2304,9 @@ local function draw_info(a)
     local at = mp.get_property_native("current-tracks/audio")
     if at then add("Аудио", track_desc(at)) end
     local st = mp.get_property_native("current-tracks/sub")
-    add("Субтитры", st and track_desc(st) or "выкл")
+    if cur.kind ~= "audio" then add("Субтитры", st and track_desc(st) or "выкл") end
     local vb, ab = mp.get_property_number("video-bitrate"), mp.get_property_number("audio-bitrate")
+    if cur.kind == "audio" then vb = nil end
     if vb or ab then
         add("Битрейт", string.format("%s%s", vb and (round(vb / 1000) .. " кбит/с видео") or "",
             ab and ((vb and " · " or "") .. round(ab / 1000) .. " кбит/с аудио") or ""))
@@ -1644,20 +2314,88 @@ local function draw_info(a)
     add("Размер", fmt_size(mp.get_property_number("file-size")))
     add("Скорость", string.format("%.2g×", mp.get_property_number("speed", 1)))
 
-    local pw = 520
+    local pw = 540
     local px, py = W - 48 - pw, 104
-    local ph = 64 + #lines * 34
-    a:shape(rrect(px, py, pw, ph, 20), C.dark, 0x40, "\\blur8")
-    a:shape(rrect(px, py, pw, ph, 20), "#121821", 0x10)
-    a:text(px + 24, py + 32, "Информация", 22, C.text, { bold = true })
+    local ph = 70 + #lines * 34
+    a:shape(rrect(px, py, pw, ph, 22), C.dark, 0x30, "\\blur10")
+    local d = rrect(px, py, pw, ph, 22)
+    a:shape(d, "#121821", 0x0C)
+    a:shape(circle(px + pw, py, 200), C.accent, 0xC8, "\\blur60\\clip(" .. d .. ")")
+    a:text(px + 26, py + 34, "Информация", 22, C.text, { bold = true })
     for i, l in ipairs(lines) do
-        local ly = py + 40 + i * 34
-        a:text(px + 24, ly, l[1], 17, C.muted)
-        a:text(px + 140, ly, fit(l[2], 17, pw - 164), 17, C.text2, { bold = true })
+        local ly = py + 44 + i * 34
+        a:text(px + 26, ly, l[1], 17, C.muted)
+        a:text(px + 142, ly, fit(l[2], 17, pw - 168), 17, C.text2, { bold = true })
     end
 end
 
-local function render_player(a)
+-- Экран музыки: обложку и размытый фон собирает vf (art_vf), здесь — текст
+local music_amb = nil
+local function render_music(a, paused)
+    local ax, ay, S = art_rect()
+    local amb = C.audio
+    if cur.src then
+        local file, st, pw, ph = thumb_file(cur.src, 64, 64, "plain", true)
+        if st == "ready" then amb = thumb_color(file, pw, ph) or C.audio end
+    end
+    music_amb = amb
+    if not cur.has_cover then
+        draw_bg(a, amb)
+        a:shape(rrect(ax - 4, ay + 18, S + 8, S + 8, 32), C.dark, 0x50, "\\blur26")
+        local d = rrect(ax, ay, S, S, 28)
+        a:shape(d, "#141C24", 0)
+        a:shape(circle(ax + S * 0.85, ay + S * 0.1, S * 0.75), amb, 0x88, "\\blur70\\clip(" .. d .. ")")
+        a:shape(circle(ax + S * 0.05, ay + S * 1.05, S * 0.6), C.violet, 0x98, "\\blur70\\clip(" .. d .. ")")
+        icon(a, "audio", ax + S / 2, ay + S / 2, S * 0.36, C.white, 0x20)
+    else
+        a:shape(rrect(ax - 6, ay + 16, S + 12, S + 10, 34), C.dark, 0x40,
+            "\\blur24\\iclip(" .. rrect(ax, ay, S, S, 24) .. ")")
+        -- затемнение справа под текстом
+        a:shape(rrect(W * 0.42, -100, W, H + 200, 0), C.dark, 0xA0, "\\blur120")
+    end
+    local tx = ax + S + 64
+    local maxw = W - 48 - tx
+    local y = ay + 36
+    local pl = playlist_label()
+    a:text(tx, y, pl and ("ТРЕК " .. pl:gsub("из", "ИЗ")) or "СЕЙЧАС ИГРАЕТ", 14, C.text2, { bold = true, sp = 1.5 })
+    if paused then
+        local lw = text_width(pl and ("ТРЕК " .. pl) or "СЕЙЧАС ИГРАЕТ", 14) * 1.12 + 40
+        a:shape(rrect(tx + lw, y - 14, 92, 28, 14), C.white, 0)
+        a:text(tx + lw + 46, y + 1, "ПАУЗА", 13, C.bg, { an = 5, bold = true, sp = 1 })
+    end
+    y = y + 54
+    for _, line in ipairs(wrap2(player_title(), 42, maxw)) do
+        a:text(tx, y, line, 42, C.text, { bold = true })
+        y = y + 52
+    end
+    local artist = meta("artist") or meta("album_artist")
+    if artist then
+        a:text(tx, y + 4, fit(artist, 26, maxw), 26, cur.has_cover and C.text or amb, { bold = true, alpha = cur.has_cover and 0x20 or 0 })
+        y = y + 42
+    end
+    local album = meta("album")
+    if album then
+        local date = meta("date")
+        a:text(tx, y + 4, fit(album .. (date and (" · " .. date:sub(1, 4)) or ""), 21, maxw), 21, C.text2)
+        y = y + 36
+    end
+    local at = mp.get_property_native("current-tracks/audio")
+    if at then
+        local sr = mp.get_property_number("audio-params/samplerate")
+        local fmt = track_desc(at) .. (sr and (" · " .. (string.format("%.1f", sr / 1000):gsub("%.0$", ""):gsub("%.", ",")) .. " кГц") or "")
+        local fw = text_width(fmt, 14) + 24
+        a:shape(rrect(tx, y + 22 - 14, math.min(fw, maxw), 28, 8), C.white, 0xD8)
+        a:text(tx + 12, y + 23, fit(fmt, 14, maxw - 24), 14, C.text2, { bold = true })
+    end
+    local np = next_path()
+    if np then
+        local ny = ay + S - 18
+        a:text(tx, ny - 26, "ДАЛЕЕ", 13, C.muted, { bold = true, sp = 1.5 })
+        a:text(tx, ny, fit((basename(np):gsub("%.[^%.]+$", "")), 19, maxw), 19, C.text2, { bold = true })
+    end
+end
+
+render_player = function(a)
     local paused = mp.get_property_bool("pause")
     local pos = cur.pos
     local dur = mp.get_property_number("duration") or cur.dur
@@ -1667,83 +2405,49 @@ local function render_player(a)
     local visible = paused or t < osd_until or is_audio or cur.loading or info_open
 
     if cur.loading and not is_audio then
-        a:shape(rrect(0, 0, W, H, 0), C.bg, 0)
+        draw_bg(a)
         draw_spinner(a, W / 2, H / 2 - 20)
         a:text(W / 2, H / 2 + 40, "Загрузка…", 20, C.muted, { an = 5, bold = true })
         draw_toast(a, 120)
         return
     end
 
-    if is_audio then
-        -- экран музыки: обложка слева (через video-margin-ratio), информация справа
-        local art_x1, art_x2, art_y1, art_y2 = W * 0.06, W * 0.5, H * 0.12, H * 0.73
-        local side = math.min(art_x2 - art_x1, art_y2 - art_y1)
-        local ax, ay = (art_x1 + art_x2 - side) / 2, (art_y1 + art_y2 - side) / 2
-        if not cur.has_cover then
-            draw_bg(a)
-            a:shape(rrect(ax, ay, side, side, 28), C.audio, 0xC8, "\\blur20")
-            a:shape(rrect(ax, ay, side, side, 28), "#16231F", 0)
-            icon(a, "audio", ax + side / 2, ay + side / 2, side * 0.42, C.audio, 0)
-        else
-            a:shape(circle(W * 0.98, H + 80, 340), C.violet, 0xDC, "\\blur100")
-        end
-        local tx = W * 0.54
-        local maxw = W - 48 - tx
-        local y = H * 0.24
-        local pl = playlist_label()
-        a:text(tx, y, pl and ("ТРЕК " .. pl:gsub("из", "ИЗ")) or "СЕЙЧАС ИГРАЕТ", 16, C.muted, { bold = true })
-        y = y + 48
-        for _, line in ipairs(wrap2(player_title(), 40, maxw)) do
-            a:text(tx, y, line, 40, C.text, { bold = true })
-            y = y + 50
-        end
-        local artist = meta("artist") or meta("album_artist")
-        if artist then a:text(tx, y + 4, fit(artist, 26, maxw), 26, C.audio, { bold = true }); y = y + 40 end
-        local album = meta("album")
-        if album then
-            local date = meta("date")
-            a:text(tx, y + 4, fit(album .. (date and (" · " .. date:sub(1, 4)) or ""), 21, maxw), 21, C.muted)
-            y = y + 34
-        end
-        local at = mp.get_property_native("current-tracks/audio")
-        if at then
-            local sr = mp.get_property_number("audio-params/samplerate")
-            a:text(tx, y + 14, fit(track_desc(at) .. (sr and (" · " .. string.format("%.1f", sr / 1000):gsub("%.0$", ""):gsub("%.", ",") .. " кГц") or ""), 16, maxw),
-                16, C.muted)
-        end
-        if paused then
-            a:shape(rrect(tx, H * 0.24 - 72, 120, 34, 17), C.white, 0xD0)
-            a:text(tx + 60, H * 0.24 - 55, "ПАУЗА", 15, C.text, { an = 5, bold = true })
-        end
-    end
+    if is_audio then render_music(a, paused) end
 
-    if not visible then draw_toast(a, 64); return end
+    local left = upnext_left()
+    if not visible then
+        if left then draw_upnext(a, left) end
+        draw_seek_fx(a)
+        draw_volume(a)
+        draw_toast(a, 64)
+        return
+    end
 
     -- верхняя и нижняя «шторки»-градиенты
     if not is_audio then
-        a:shape(rrect(-200, -260, W + 400, 380, 0), C.dark, 0x48, "\\blur60")
-        a:shape(rrect(-200, H - 150, W + 400, 400, 0), C.dark, 0x30, "\\blur60")
+        a:shape(rrect(-200, -260, W + 400, 380, 0), C.dark, 0x40, "\\blur60")
+        a:shape(rrect(-200, H - 170, W + 400, 420, 0), C.dark, 0x28, "\\blur60")
     end
 
     if not is_audio then
         local pl = playlist_label()
         local sub = {}
-        if pl then sub[#sub + 1] = pl end
+        if is_image then sub[#sub + 1] = slideshow_timer and "СЛАЙД-ШОУ" or "ФОТО" end
+        if pl then sub[#sub + 1] = upper(pl) end
         if cur.path then
             local parent = cur.path:match("([^/]+)/[^/]+$")
-            if parent then sub[#sub + 1] = parent end
+            if parent then sub[#sub + 1] = upper(parent) end
         end
-        if is_image and slideshow_timer then sub[#sub + 1] = "слайд-шоу" end
-        a:text(48, 46, fit(player_title(), 28, W - 300), 28, C.text, { bold = true, bord = 1.2, bord_alpha = 0xA0 })
-        a:text(48, 80, table.concat(sub, "  ·  "), 17, C.text2, { bord = 1, bord_alpha = 0xA0 })
-        draw_status(a, 46)
-    else
-        draw_status(a, 46)
+        a:text(48, 40, fit(table.concat(sub, "  ·  "), 14, W - 320), 14, C.text2,
+            { bold = true, sp = 1.2, bord = 1, bord_alpha = 0xA0 })
+        a:text(48, 74, fit(player_title(), 30, W - 320), 30, C.text, { bold = true, bord = 1.2, bord_alpha = 0xA0 })
     end
+    draw_status(a, 46)
 
     if paused and not is_audio and not is_image then
-        a:shape(circle(W / 2, H / 2, 58), C.dark, 0x60, "\\blur2")
-        icon(a, "pause", W / 2, H / 2, 52, C.white, 0)
+        a:shape(circle(W / 2, H / 2, 66), C.dark, 0x50, "\\blur6")
+        a:shape(circle(W / 2, H / 2, 66), C.white, 0xE4)
+        icon(a, "pause", W / 2, H / 2, 50, C.white, 0)
     end
 
     local hy = H - 34
@@ -1755,7 +2459,7 @@ local function render_player(a)
             { "B", "Назад", player_back },
         })
     else
-        draw_progress(a, H - 104, pos, dur)
+        draw_progress(a, H - 104, pos, dur, is_audio and music_amb or nil)
         draw_hints(a, 48, hy, {
             { "A", paused and "Играть" or "Пауза", toggle_pause },
             { "LR", "±" .. o.seek_small .. " с" },
@@ -1769,9 +2473,14 @@ local function render_player(a)
             { an = 6, bold = true, bord = 1, bord_alpha = 0xA0 })
     end
 
+    if left then draw_upnext(a, left) end
+    draw_seek_fx(a)
+    draw_volume(a)
     if info_open then draw_info(a) end
     draw_toast(a, 132)
 end
+
+end -- рендер плеера
 
 ---------------------------------------------------------------------------
 -- Главный рендер
@@ -1819,6 +2528,7 @@ mp.add_periodic_timer(0.2, function()
     local toast_on = toast_msg ~= nil and now() < toast_until
     if mode == "player" then
         local vis = mp.get_property_bool("pause") or now() < osd_until or cur.kind == "audio" or cur.loading or info_open
+            or now() < vol_until or now() - seek_fx.t < 1 or upnext_left() ~= nil
         if vis or vis ~= last_vis or toast_on ~= last_toast then request_render() end
         last_vis = vis
     else
@@ -1877,6 +2587,7 @@ mp.register_script_message("deck-gamepad", function(text)
 end)
 
 -- Старт
+probe_thumbs()
 start_gamepad_bridge()
 set_bindings(browser_bindings())
 load_items()
