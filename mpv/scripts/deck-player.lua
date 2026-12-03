@@ -158,7 +158,7 @@ end
 -- Состояние (прогресс просмотра, последняя папка, настройки)
 ---------------------------------------------------------------------------
 
-local state = { progress = {}, watched = {}, last_dir = nil, sort = 1, show_all = false, volume = nil }
+local state = { progress = {}, watched = {}, books = {}, reader = {}, last_dir = nil, sort = 1, show_all = false, volume = nil }
 
 local function load_state()
     local f = io.open(STATE_FILE, "r")
@@ -176,6 +176,8 @@ local function load_state()
     end
     state.progress = as_map(state.progress)
     state.watched = as_map(state.watched)
+    state.books = as_map(state.books)
+    state.reader = as_map(state.reader)
 end
 
 local function save_state()
@@ -200,17 +202,34 @@ local EXT = {}
 for e in ("mkv mp4 m4v avi mov wmv flv webm ts m2ts mts mpg mpeg vob 3gp ogv rmvb rm divx asf f4v hevc h264 y4m"):gmatch("%S+") do EXT[e] = "video" end
 for e in ("mp3 flac wav ogg oga opus m4a m4b aac wma alac ape wv aiff aif dsf dff mka ac3 dts mpc tta"):gmatch("%S+") do EXT[e] = "audio" end
 for e in ("jpg jpeg png gif webp bmp tif tiff heic heif avif jxl"):gmatch("%S+") do EXT[e] = "image" end
+for e in ("epub fb2"):gmatch("%S+") do EXT[e] = "book" end
+EXT.txt_min = 8192 -- .txt меньше 8 КБ — скорее заметка, чем книга
+-- Документы, которые читалка пока не открывает: показываем честно, с подсказкой
+for e in ("pdf djvu djv mobi azw azw3 doc docx rtf odt cbz cbr"):gmatch("%S+") do EXT[e] = "doc" end
+
+-- Тип по имени файла: kind, расширение, название без расширения.
+-- Для .txt возвращает "txt": книга это или нет, решает размер.
+local function name_kind(n)
+    if lower(n):match("%.fb2%.zip$") then return "book", "fb2", n:sub(1, #n - 8) end
+    local ext = n:match("%.([^%./]+)$")
+    local lext = ext and ext:lower()
+    local title = ext and n:sub(1, #n - #ext - 1) or n
+    if lext == "txt" then return "txt", lext, title end -- книга, если не меньше EXT.txt_min
+    return lext and EXT[lext] or "other", lext, title
+end
 
 local function kind_of(path)
-    local ext = path and path:match("%.([^%./]+)$")
-    return ext and EXT[ext:lower()] or "video"
+    if not path then return "video" end
+    local k = name_kind(basename(path))
+    if k == "txt" then return "book" end
+    return k == "other" and "video" or k
 end
 
 local C = {
     bg = "#0B0E13", row_sel = "#1A2431", text = "#F2F5FA", text2 = "#C3CCD8",
     muted = "#7D8797", faint = "#2A313C", dark = "#000000", white = "#FFFFFF",
     accent = o.accent, violet = "#7B5CFF",
-    video = "#FF5C7A", audio = "#2FD39A", image = "#FFB547", dir = "#8C9BFF",
+    video = "#FF5C7A", audio = "#2FD39A", image = "#FFB547", dir = "#8C9BFF", book = "#E0A867", doc = "#9AA3B2",
     drive = o.accent, sd = "#FF9F43", home = "#A78BFA", wifi = "#22D3EE", other = "#8A93A3", ok = "#2FD39A",
 }
 local function kind_color(k) return C[k] or C.other end
@@ -269,6 +288,7 @@ function Ass:text(x, y, s, size, color, op)
         op.an or 4, f1(x), f1(y), o.font, size, op.bold and 1 or 0, op.bord or 0,
         ass_color(color), op.alpha or 0, op.bord_alpha or 0x70)
     if op.sp then tags = tags .. "\\fsp" .. op.sp end
+    if op.italic then tags = tags .. "\\i1" end
     if op.clip then
         tags = tags .. string.format("\\clip(%d,%d,%d,%d)", op.clip[1], op.clip[2], op.clip[3], op.clip[4])
     end
@@ -323,6 +343,11 @@ local function icon(a, kind, cx, cy, s, color, alpha)
         a:shape(arc(s * 0.22, s * 0.34), color, alpha)
         a:shape(arc(s * 0.46, s * 0.58), color, alpha)
         a:shape(arc(s * 0.70, s * 0.82), color, alpha)
+    elseif kind == "book" then
+        a:shape(poly({ cx - s * 0.48, cy - s * 0.34, cx - s * 0.04, cy - s * 0.26, cx - s * 0.04, cy + s * 0.42,
+            cx - s * 0.48, cy + s * 0.34 }), color, alpha)
+        a:shape(poly({ cx + s * 0.04, cy - s * 0.26, cx + s * 0.48, cy - s * 0.34, cx + s * 0.48, cy + s * 0.34,
+            cx + s * 0.04, cy + s * 0.42 }), color, math.max(alpha, 0x50))
     elseif kind == "check" then
         a:shape(poly({ cx - s * 0.4, cy, cx - s * 0.26, cy - s * 0.14, cx - s * 0.1, cy + s * 0.04,
             cx + s * 0.3, cy - s * 0.36, cx + s * 0.44, cy - s * 0.22, cx - s * 0.1, cy + s * 0.32 }), color, alpha)
@@ -585,9 +610,90 @@ local function get_meta(src)
     return m or nil
 end
 
+-- Книги: название, автор, обложка (их достаёт deck-book.py, результат лежит рядом с миниатюрами)
+local Book = { info = {} }
+
+function Book.base(mkey) return THUMB_DIR .. "/" .. mkey .. ".book" end
+
+function Book.get(src)
+    if not src or not src.path then return nil end
+    local k = src_key(src)
+    local i = Book.info[k]
+    if i == nil then
+        local f = io.open(Book.base(k) .. ".json", "r")
+        i = f and utils.parse_json(f:read("*a") or "") or false
+        if f then f:close() end
+        if type(i) ~= "table" then i = false end
+        Book.info[k] = i
+    end
+    return i or nil
+end
+
+-- Разбивка текста на строки по ширине (не больше n строк, последняя с многоточием)
+function Book.wrap(s, fs, maxw, n)
+    local lines, line = {}, ""
+    for word in tostring(s or ""):gmatch("%S+") do
+        local cand = line == "" and word or (line .. " " .. word)
+        if line ~= "" and text_width(cand, fs) > maxw then
+            lines[#lines + 1] = line
+            line = word
+        else
+            line = cand
+        end
+    end
+    if line ~= "" then lines[#lines + 1] = line end
+    if n and #lines > n then
+        local last = table.concat(lines, " ", n)
+        for i = #lines, n, -1 do lines[i] = nil end
+        lines[n] = fit(last .. " …", fs, maxw)
+    end
+    for i, l in ipairs(lines) do lines[i] = fit(l, fs, maxw) end
+    return lines
+end
+
+-- Обложка-заглушка для книг без картинки (TXT, FB2 без coverpage)
+Book.PAL = { "#7A2E3A", "#24506E", "#35603F", "#6E4A26", "#46397A", "#6B2E5C", "#2A6464" }
+function Book.gen_cover(a, x, y, w, h, title, author)
+    title = title or ""
+    local col = Book.PAL[(tonumber(hash(title):match("^%d+")) or 0) % #Book.PAL + 1]
+    local d = rrect(x, y, w, h, math.max(3, w * 0.035))
+    a:shape(rrect(x + w * 0.04, y + h * 0.03, w, h, math.max(3, w * 0.035)), C.dark, 0x60, "\\blur" .. round(w * 0.06))
+    a:shape(d, col, 0)
+    a:shape(circle(x + w * 0.9, y + h * 0.05, w * 0.8), C.white, 0xE0, "\\blur" .. round(w * 0.3) .. "\\clip(" .. d .. ")")
+    a:shape(rrect(x, y, w * 0.06, h, 0), C.dark, 0xA0, "\\clip(" .. d .. ")")
+    local gold = "#E9D5A6"
+    a:shape(rrect(x + w * 0.16, y + h * 0.16, w * 0.7, math.max(1, h * 0.006), 0), gold, 0x50)
+    a:shape(rrect(x + w * 0.16, y + h * 0.7, w * 0.7, math.max(1, h * 0.006), 0), gold, 0x50)
+    local fs = clamp(round(w * 0.105), 6, 34)
+    for word in title:gmatch("%S+") do -- длинное слово не режем, а уменьшаем шрифт
+        local ww = text_width(word, 1) * 1.08
+        if ww * fs > w * 0.76 then fs = math.max(5, math.floor(w * 0.76 / ww)) end
+    end
+    local lines = Book.wrap(title, fs, w * 0.74, 4)
+    local ty = y + h * 0.43 - (#lines - 1) * fs * 0.6
+    for _, l in ipairs(lines) do
+        a:text(x + w * 0.53, ty, l, fs, "#F6EEDC", { an = 5, bold = true })
+        ty = ty + fs * 1.2
+    end
+    if author and author ~= "" then
+        local afs = math.max(5, round(fs * 0.68))
+        a:text(x + w * 0.53, y + h * 0.8, fit(author, afs, w * 0.76), afs, gold, { an = 5, alpha = 0x20 })
+    end
+end
+
 local function job_vf(job)
     local base = string.format("scale=%d:%d:force_original_aspect_ratio=increase:flags=bicubic,crop=%d:%d,setsar=1",
         job.w, job.h, job.w, job.h)
+    if job.fit and job.w > job.h then
+        -- обложка книги в широкой карточке: целиком по центру, по бокам — она же, размытая
+        local function ev(n) return math.max(2, math.floor(n / 2) * 2) end
+        local m = round(job.h * 0.09)
+        local qw, qh = ev(job.w / 4), ev(job.h / 4)
+        base = string.format("format=rgb24,split=2[bg][fg];[bg]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+            .. "setsar=1,boxblur=lr=5:lp=2,scale=%d:%d,eq=brightness=-0.2:saturation=1.2[b];"
+            .. "[fg]scale=%d:%d:force_original_aspect_ratio=decrease:flags=bicubic,setsar=1[f];[b][f]overlay=(W-w)/2:(H-h)/2",
+            qw, qh, qw, qh, job.w, job.h, job.w - 2 * m, job.h - 2 * m)
+    end
     if thumbs.plain or job.style == "plain" then return "lavfi=[" .. base .. ",format=bgra]" end
     local r = tonumber(job.style:match("^card(%d+)$"))
     if r then return "lavfi=[" .. base .. "," .. premul_vf(rounded_alpha(math.max(1, round(r * SCALE)))) .. "]" end
@@ -595,6 +701,67 @@ local function job_vf(job)
 end
 
 local run_thumb_jobs
+do
+local function thumb_done(job, ok, tmp)
+    if ok then
+        os.rename(tmp, job.file)
+        thumbs.status[job.file] = "ready"
+    else
+        if tmp then os.remove(tmp) end
+        local mk = io.open(job.file .. ".fail", "w")
+        if mk then mk:close() end
+        thumbs.status[job.file] = "fail"
+    end
+end
+
+local function thumb_launch(job)
+    local tmp = job.file .. ".tmp"
+    local args = { o.mpv_bin, "--no-config", "--msg-level=all=no,term-msg=info", "--no-audio", "--no-sub",
+        "--hwdec=no", "--frames=1", "--vf=" .. job_vf(job), "--ovc=rawvideo", "--of=rawvideo", "--o=" .. tmp,
+        "--term-playing-msg=" .. META_MSG }
+    if job.kind == "video" then args[#args + 1] = "--start=20%" end
+    args[#args + 1] = "--"
+    args[#args + 1] = job.path
+    mp.command_native_async({ name = "subprocess", args = args, playback_only = false,
+        capture_stdout = true, capture_stderr = true }, function(_, res)
+        thumbs.running = thumbs.running - 1
+        local m = (not job.fit) and res and parse_meta((res.stdout or "") .. "\n" .. (res.stderr or ""))
+        if m and not thumbs.meta[job.mkey] then
+            thumbs.meta[job.mkey] = m
+            local f = io.open(THUMB_DIR .. "/" .. job.mkey .. ".meta", "w")
+            if f then f:write(m.line, "\n"); f:close() end
+        end
+        local sz = file_size(tmp)
+        thumb_done(job, sz and sz >= job.w * job.h * 4, tmp)
+        request_render()
+        run_thumb_jobs()
+    end)
+end
+
+-- Книга: сначала deck-book.py достаёт обложку, потом она идёт в обычный конвейер миниатюр
+local function book_launch(job)
+    local info = Book.get(job)
+    if info then
+        if info.cover and utils.file_info(info.cover) then
+            job.path, job.fit = info.cover, true
+            thumb_launch(job)
+        else
+            thumbs.running = thumbs.running - 1
+            thumb_done(job, false)
+            request_render()
+            run_thumb_jobs()
+        end
+        return
+    end
+    local script = mp.command_native({ "expand-path", "~~/bin/deck-book.py" })
+    mp.command_native_async({ name = "subprocess", playback_only = false, capture_stdout = true, capture_stderr = true,
+        args = { o.python, script, "cover", job.path, Book.base(job.mkey) } }, function()
+        Book.info[job.mkey] = nil
+        if not Book.get(job) then Book.info[job.mkey] = { title = job.title } end
+        book_launch(job)
+    end)
+end
+
 run_thumb_jobs = function()
     if not thumbs.ready then return end
     while thumbs.running < o.thumb_workers and #thumbs.queue > 0 do
@@ -602,38 +769,11 @@ run_thumb_jobs = function()
         if not thumbs.status[job.file] then
             thumbs.status[job.file] = "pending"
             thumbs.running = thumbs.running + 1
-            local tmp = job.file .. ".tmp"
-            local args = { o.mpv_bin, "--no-config", "--msg-level=all=no,term-msg=info", "--no-audio", "--no-sub",
-                "--hwdec=no", "--frames=1", "--vf=" .. job_vf(job), "--ovc=rawvideo", "--of=rawvideo", "--o=" .. tmp,
-                "--term-playing-msg=" .. META_MSG }
-            if job.kind == "video" then args[#args + 1] = "--start=20%" end
-            args[#args + 1] = "--"
-            args[#args + 1] = job.path
-            mp.command_native_async({ name = "subprocess", args = args, playback_only = false,
-                capture_stdout = true, capture_stderr = true }, function(_, res)
-                thumbs.running = thumbs.running - 1
-                local m = res and parse_meta((res.stdout or "") .. "\n" .. (res.stderr or ""))
-                if m and not thumbs.meta[job.mkey] then
-                    thumbs.meta[job.mkey] = m
-                    local f = io.open(THUMB_DIR .. "/" .. job.mkey .. ".meta", "w")
-                    if f then f:write(m.line, "\n"); f:close() end
-                end
-                local sz = file_size(tmp)
-                if sz and sz >= job.w * job.h * 4 then
-                    os.rename(tmp, job.file)
-                    thumbs.status[job.file] = "ready"
-                else
-                    os.remove(tmp)
-                    local mk = io.open(job.file .. ".fail", "w")
-                    if mk then mk:close() end
-                    thumbs.status[job.file] = "fail"
-                end
-                request_render()
-                run_thumb_jobs()
-            end)
+            if job.kind == "book" then book_launch(job) else thumb_launch(job) end
         end
     end
 end
+end -- конвейер миниатюр
 
 -- Проверка, что в сборке ffmpeg есть geq; иначе миниатюры будут без скруглений
 local function probe_thumbs()
@@ -661,7 +801,8 @@ local function thumb_file(src, w, h, style, queue, front)
     local file = string.format("%s/%s_%dx%d_%s.bgra", THUMB_DIR, src_key(src), pw, ph, style)
     local st = thumb_status(file, pw * ph * 4)
     if st == nil and queue ~= false then
-        local job = { file = file, path = src.path, kind = src.kind, w = pw, h = ph, style = style, mkey = src_key(src) }
+        local job = { file = file, path = src.path, kind = src.kind, w = pw, h = ph, style = style, mkey = src_key(src),
+            size = src.size, mtime = src.mtime, title = src.title }
         if front then table.insert(thumbs.queue, 1, job) else thumbs.queue[#thumbs.queue + 1] = job end
     end
     return file, st, pw, ph
@@ -747,19 +888,23 @@ local function scan_dir(path)
     end
     for _, n in ipairs(files) do
         if n:sub(1, 1) ~= "." then
-            local ext = n:match("%.([^%./]+)$")
-            local lext = ext and ext:lower()
-            local kind = lext and EXT[lext] or "other"
+            local kind, lext, title = name_kind(n)
+            local p, fi = join(path, n), nil
+            if kind == "txt" then
+                fi = utils.file_info(p)
+                kind = (fi and fi.size or 0) >= EXT.txt_min and "book" or "other"
+            end
             if kind ~= "other" or state.show_all then
-                local p = join(path, n)
-                local fi = utils.file_info(p)
-                items[#items + 1] = { name = n, title = ext and n:sub(1, #n - #ext - 1) or n, ext = lext,
+                fi = fi or utils.file_info(p)
+                items[#items + 1] = { name = n, title = title, ext = lext,
                     path = p, kind = kind, size = fi and fi.size, mtime = fi and fi.mtime, key = sort_key(n) }
             end
         end
     end
     local has_av = false
-    for _, it in ipairs(items) do if it.kind == "video" or it.kind == "audio" then has_av = true; break end end
+    for _, it in ipairs(items) do
+        if it.kind == "video" or it.kind == "audio" or it.kind == "book" then has_av = true; break end
+    end
     if has_av and not state.show_all then
         local kept = {}
         for _, it in ipairs(items) do
@@ -803,6 +948,9 @@ local function continue_items()
     for p, pr in pairs(state.progress) do
         if type(pr) == "table" and pr.pos then list[#list + 1] = { p, pr.t or 0 } end
     end
+    for p, bk in pairs(state.books) do
+        if type(bk) == "table" and bk.pct and bk.pct > 0 and not bk.done then list[#list + 1] = { p, bk.t or 0 } end
+    end
     table.sort(list, function(x, y) if x[2] ~= y[2] then return x[2] > y[2] end return x[1] < y[1] end)
     local items = {}
     for _, e in ipairs(list) do
@@ -810,8 +958,8 @@ local function continue_items()
         local fi = utils.file_info(e[1])
         if fi and fi.is_file then
             local n = basename(e[1])
-            local ext = n:match("%.([^%./]+)$")
-            items[#items + 1] = { title = ext and n:sub(1, #n - #ext - 1) or n, name = n, ext = ext and ext:lower(),
+            local _, ext, title = name_kind(n)
+            items[#items + 1] = { title = title, name = n, ext = ext,
                 path = e[1], kind = kind_of(e[1]), size = fi.size, mtime = fi.mtime, cont = true, key = "" }
         end
     end
@@ -1094,6 +1242,9 @@ local function activate()
     local it = B.items[B.cursor]
     if not it then return end
     if it.wifi then open_wifi()
+    elseif it.kind == "book" then Book.open(it.path)
+    elseif it.kind == "doc" then
+        toast("Формат " .. upper(it.ext or "") .. " пока не открывается. Читаются EPUB, FB2 и TXT", 3.5)
     elseif it.cont then play_in_folder(it.path)
     elseif it.is_dir then open_dir(it)
     elseif it.kind == "other" then start_playback({ it.path }, 1, "video")
@@ -1503,7 +1654,8 @@ local GAP = 20
 local GRID_TOP, HOME_TOP = 336, 200
 local HERO_Y, HERO_H = 84, 240
 
-local KIND_LABEL = { dir = "ПАПКА", video = "ВИДЕО", audio = "МУЗЫКА", image = "ФОТО", other = "ФАЙЛ" }
+local KIND_LABEL = { dir = "ПАПКА", video = "ВИДЕО", audio = "МУЗЫКА", image = "ФОТО", book = "КНИГА",
+    doc = "ДОКУМЕНТ", other = "ФАЙЛ" }
 
 local function grid_cols() return math.max(3, math.floor((W - 96 + GAP) / 240)) end
 local function card_w() local c = grid_cols(); return math.floor((W - 96 - GAP * (c - 1)) / c) end
@@ -1518,8 +1670,11 @@ local function dir_info(path, shallow)
     local best = {}
     for _, n in ipairs(utils.readdir(path, "files") or {}) do
         if n:sub(1, 1) ~= "." then
-            local base, ext = n:match("^(.*)%.([^%./]+)$")
-            local k = ext and EXT[ext:lower()]
+            local k, _, base = name_kind(n)
+            if k == "txt" then
+                local fi = utils.file_info(join(path, n))
+                k = (fi and fi.size or 0) >= EXT.txt_min and "book" or nil
+            elseif k == "other" then k = nil end
             if k == "image" and COVER_NAMES[lower(base)] then
                 c.cover = n
             elseif k then
@@ -1535,6 +1690,7 @@ local function dir_info(path, shallow)
         if n:sub(1, 1) ~= "." and not SKIP[n] then c.dirs = c.dirs + 1; subs[#subs + 1] = n end
     end
     local pick = c.cover or (best.video and best.video[2]) or (best.image and best.image[2]) or (best.audio and best.audio[2])
+        or (best.book and best.book[2])
     if pick then
         local p = join(path, pick)
         local fi = utils.file_info(p)
@@ -1557,6 +1713,8 @@ local function dir_summary(c)
     if c.kinds.video then p[#p + 1] = c.kinds.video .. " видео" end
     if c.kinds.audio then p[#p + 1] = c.kinds.audio .. " " .. plural(c.kinds.audio, "трек", "трека", "треков") end
     if c.kinds.image then p[#p + 1] = c.kinds.image .. " фото" end
+    if c.kinds.book then p[#p + 1] = c.kinds.book .. " " .. plural(c.kinds.book, "книга", "книги", "книг") end
+    if c.kinds.doc then p[#p + 1] = c.kinds.doc .. " " .. plural(c.kinds.doc, "документ", "документа", "документов") end
     if #p == 0 then return "Нет медиафайлов" end
     return table.concat(p, " · ")
 end
@@ -1583,7 +1741,7 @@ end
 local function src_of(it)
     if not it or it.wifi or it.root then return nil end
     if it.is_dir then return dir_info(it.path).src end
-    if it.kind == "other" then return nil end
+    if it.kind == "other" or it.kind == "doc" then return nil end
     return it
 end
 
@@ -1637,7 +1795,7 @@ local function compute_layout()
             if it.drive then has_drive = true end
         end
         if n_cont > 0 then
-            L.labels[#L.labels + 1] = { y = y, text = "Продолжить просмотр" }
+            L.labels[#L.labels + 1] = { y = y, text = "Продолжить" }
             y, pad = y + 38, 38
             add_grid(1, n_cont, th + 58, 18)
             y = y + 24
@@ -1810,6 +1968,7 @@ local function draw_pill(a, x, y, btn, label, primary, fn)
     if fn then add_hit(x, y - h / 2, x + w, y + h / 2, fn) end
     return x + w
 end
+Book.pill = draw_pill
 
 local function item_sub(it)
     if it.wifi then
@@ -1820,8 +1979,24 @@ local function item_sub(it)
 end
 
 -- Подпись под карточкой: прогресс, длительность, исполнитель, формат
+local function book_pct(it)
+    local bk = state.books[it.path]
+    return type(bk) == "table" and bk.pct or nil, type(bk) == "table" and bk.done
+end
+
 local function card_sub(it)
     if it.is_dir then return dir_summary(dir_info(it.path)), C.muted end
+    if it.kind == "book" then
+        local pct, done = book_pct(it)
+        if done then return "Прочитано", C.ok, true end
+        if pct and pct > 0 then return "Прочитано " .. math.max(1, round(pct * 100)) .. "%", C.accent end
+        local bi = Book.get(it)
+        local parts = {}
+        if bi and bi.author and bi.author ~= "" then parts[#parts + 1] = bi.author
+        elseif it.size then parts[#parts + 1] = fmt_size(it.size) end
+        parts[#parts + 1] = (it.ext or ""):upper()
+        return table.concat(parts, " · "), C.muted
+    end
     local pr = state.progress[it.path]
     if pr and pr.pos and pr.dur and pr.dur > 0 then return "Осталось " .. fmt_dur(pr.dur - pr.pos), C.accent end
     if state.watched[it.path] then return "Просмотрено", C.ok, true end
@@ -1849,17 +2024,28 @@ local function draw_card(a, it, idx, x, y, w, sel, slot, amb)
     local d = rrect(x, y, w, th, 12)
     a:shape(d, "#161D28", 0)
     a:shape(circle(x + w * 0.85, y + th * 0.05, w * 0.55), kc, sel and 0x98 or 0xB8, "\\blur34\\clip(" .. d .. ")")
-    icon(a, it.kind, x + w / 2, y + th / 2, 40, kc, 0)
+    local bi = it.kind == "book" and Book.get(it) or nil
+    if it.kind == "book" then
+        local ch = th - 18
+        Book.gen_cover(a, x + (w - ch * 0.68) / 2, y + 9, ch * 0.68, ch, bi and bi.title or it.title, bi and bi.author)
+    else
+        icon(a, it.kind, x + w / 2, y + th / 2, 40, kc, 0)
+    end
     local src = src_of(it)
     if src then
         local file, st, pw, ph = thumb_file(src, w, th, "card12", true)
         if st == "ready" then thumb_show(slot, file, x, y, pw, ph) end
     end
     local pr = state.progress[it.path]
+    local frac = pr and pr.pos and pr.dur and pr.dur > 0 and pr.pos / pr.dur or nil
+    if it.kind == "book" then
+        local pct, done = book_pct(it)
+        if pct and pct > 0 and not done then frac = pct end
+    end
     local ty = y + th + 24
-    if pr and pr.pos and pr.dur and pr.dur > 0 then
+    if frac then
         a:shape(rrect(x + 2, y + th + 7, w - 4, 4, 2), C.white, 0xC8)
-        a:shape(rrect(x + 2, y + th + 7, math.max(4, (w - 4) * clamp(pr.pos / pr.dur, 0, 1)), 4, 2), C.accent, 0)
+        a:shape(rrect(x + 2, y + th + 7, math.max(4, (w - 4) * clamp(frac, 0, 1)), 4, 2), C.accent, 0)
         ty = ty + 6
     end
     local tx, maxw = x + 2, w - 4
@@ -1871,6 +2057,8 @@ local function draw_card(a, it, idx, x, y, w, sel, slot, amb)
     if it.kind == "audio" then
         local m = get_meta(it)
         if m and m.title then title = m.title end
+    elseif bi and bi.title then
+        title = bi.title
     end
     a:text(tx, ty, fit(title, 18, maxw), 18, sel and C.text or C.text2, { bold = true })
     local sub, scol, check = card_sub(it)
@@ -1913,7 +2101,18 @@ local function draw_hero(a, it)
     local hw = W - hx
     local src = src_of(it)
     local shown = false
-    if src and not thumbs.plain then
+    local bi = it.kind == "book" and Book.get(it) or nil
+    if it.kind == "book" then
+        -- книга: обложка стоит «на полке» справа, за ней мягкий свет её цвета
+        local ch = HERO_H - 16
+        local cw = round(ch * 0.66)
+        local cx, cy = W - 48 - cw - 70, HERO_Y + 6
+        a:shape(circle(cx + cw / 2, cy + ch / 2, ch * 0.75), kc, 0xB8, "\\blur80")
+        Book.gen_cover(a, cx, cy, cw, ch, bi and bi.title or it.title, bi and bi.author)
+        local file, st, pw, ph = thumb_file(it, cw, ch, "card6", true, true)
+        if st == "ready" then thumb_show(1, file, cx, cy, pw, ph) end
+        shown = true
+    elseif src and not thumbs.plain then
         local file, st, pw, ph = thumb_file(src, hw, HERO_H, "hero2", true, true)
         if st == "ready" then thumb_show(1, file, hx, HERO_Y, pw, ph); shown = true end
     end
@@ -1932,6 +2131,7 @@ local function draw_hero(a, it)
     local m = (not it.is_dir) and get_meta(it) or nil
     local title = it.title
     if it.kind == "audio" and m and m.title then title = m.title end
+    if bi and bi.title then title = bi.title end
     local lines = wrap2(title, 36, maxw)
     for _, line in ipairs(lines) do
         a:text(x, y, line, 36, C.text, { bold = true })
@@ -1940,8 +2140,11 @@ local function draw_hero(a, it)
     local parts, pill = {}, nil
     if it.is_dir then
         parts[1] = dir_summary(dir_info(it.path))
+    elseif it.kind == "book" then
+        if bi and bi.author and bi.author ~= "" then parts[#parts + 1] = bi.author end
+        parts[#parts + 1] = fmt_size(it.size)
     else
-        if m then
+        if m and it.kind ~= "doc" then
             if it.kind == "audio" then
                 if m.artist then parts[#parts + 1] = m.artist end
                 if m.album then parts[#parts + 1] = m.album end
@@ -1966,8 +2169,22 @@ local function draw_hero(a, it)
     a:text(mx, my, fit(table.concat(parts, "  ·  "), 18, maxw - (mx - x)), 18, C.text2)
     y = my + 34
     local pr = state.progress[it.path]
+    local pct, done = book_pct(it)
+    if it.kind == "book" then pr = pct and pct > 0 and not done end
     if #lines == 1 then
-        if pr and pr.pos and pr.dur and pr.dur > 0 then
+        if it.kind == "book" then
+            if done then
+                icon(a, "check", x + 8, y, 15, C.ok, 0)
+                a:text(x + 24, y, "Прочитано", 16, C.ok, { bold = true })
+            elseif pr then
+                local bw = 200
+                a:shape(rrect(x, y - 3, bw, 6, 3), C.white, 0xC8)
+                a:shape(rrect(x, y - 3, math.max(6, bw * clamp(pct, 0, 1)), 6, 3), C.accent, 0)
+                a:text(x + bw + 14, y, "Прочитано " .. math.max(1, round(pct * 100)) .. "%", 16, C.accent, { bold = true })
+            elseif bi and bi.annotation then
+                a:text(x, y, fit(bi.annotation, 16, maxw), 16, C.muted)
+            end
+        elseif pr and pr.pos and pr.dur and pr.dur > 0 then
             local bw = 200
             a:shape(rrect(x, y - 3, bw, 6, 3), C.white, 0xC8)
             a:shape(rrect(x, y - 3, math.max(6, bw * clamp(pr.pos / pr.dur, 0, 1)), 6, 3), C.accent, 0)
@@ -1978,9 +2195,12 @@ local function draw_hero(a, it)
         end
     end
     local label = (it.is_dir and "Открыть") or (pr and "Продолжить") or (it.kind == "image" and "Смотреть")
-        or (it.kind == "audio" and "Слушать") or "Смотреть"
-    local bx = draw_pill(a, x, 300, "A", label, true, activate)
-    draw_pill(a, bx + 14, 300, "X", "Всё подряд", false, function() play_folder(false) end)
+        or (it.kind == "audio" and "Слушать") or (it.kind == "book" and "Читать")
+        or (it.kind == "doc" and "Не поддерживается") or "Смотреть"
+    local bx = draw_pill(a, x, 300, "A", label, it.kind ~= "doc", activate)
+    if first_media_kind() then
+        draw_pill(a, bx + 14, 300, "X", "Всё подряд", false, function() play_folder(false) end)
+    end
 end
 
 local function draw_empty(a, kind, title, sub)
@@ -2483,6 +2703,588 @@ end
 end -- рендер плеера
 
 ---------------------------------------------------------------------------
+-- Читалка: EPUB, FB2, TXT. Текст готовит deck-book.py (блоки и оглавление),
+-- здесь — перенос строк по реальной ширине шрифта, страницы, темы, оглавление.
+---------------------------------------------------------------------------
+
+-- отдельная функция, а не do-блок: у главного чанка LuaJIT лимит в 200 локальных
+;(function()
+local render_reader
+local THEMES = {
+    { name = "Ночь", bg = "#16181D", text = "#D8D3C6", muted = "#737881", accent = "#E0A867", panel = "#20232A" },
+    { name = "Сепия", bg = "#F1E6CF", text = "#3B2F22", muted = "#8E7C63", accent = "#A2672A", panel = "#E4D6B8" },
+    { name = "День", bg = "#F7F7F4", text = "#1D2025", muted = "#868C95", accent = "#2F6FDE", panel = "#E8E8E3" },
+    { name = "Чёрная", bg = "#000000", text = "#A6A6A6", muted = "#555555", accent = "#C9A06A", panel = "#121212" },
+}
+local SIZE_MIN, SIZE_MAX = 18, 40
+local RD = { path = nil, pages = {} }
+
+local function rs()
+    local r = state.reader
+    r.size = clamp(tonumber(r.size) or 24, SIZE_MIN, SIZE_MAX)
+    r.theme = clamp(tonumber(r.theme) or 1, 1, #THEMES)
+    return r
+end
+local function theme() return THEMES[rs().theme] end
+
+-- Ширина символов: меряем настоящим шрифтом через libass (compute_bounds);
+-- если mpv так не умеет — берём приблизительную таблицу из char_w
+local meas = mp.create_osd_overlay("ass-events")
+meas.hidden, meas.compute_bounds = true, true
+meas.res_x, meas.res_y = 1000, 1000
+local cw_cache, cw_base, can_measure = { [false] = {}, [true] = {} }, {}, true
+
+local function measure(s, bold)
+    meas.data = string.format("{\\an7\\pos(0,0)\\fn%s\\fs40\\b%d\\q2\\bord0\\shad0}%s", o.font, bold and 1 or 0, esc(s))
+    local ok, r = pcall(function() return meas:update() end)
+    if ok and type(r) == "table" and r.x0 and r.x1 then return r.x1 - r.x0 end
+end
+
+local function cwidth(c, bold)
+    local t = cw_cache[bold]
+    local v = t[c]
+    if v then return v end
+    if can_measure then
+        local base = cw_base[bold]
+        if not base then
+            base = measure("||", bold)
+            if not base then can_measure = false end
+            cw_base[bold] = base
+        end
+        local full = base and measure("|" .. c:rep(10) .. "|", bold)
+        if full then v = (full - base) / 400 end
+    end
+    if not v or v <= 0 or v > 2 then v = char_w(c) * (bold and 1.05 or 1) end
+    t[c] = v
+    return v
+end
+
+local function geom()
+    local fs = rs().size
+    local pw = math.min(W - 180, round(fs * 30))
+    return { fs = fs, lh = round(fs * 1.5), pw = pw, x = round((W - pw) / 2), top = 92, bottom = H - 86 }
+end
+
+-- k — размер относительно основного, gap/after — отступы в строках, ind/left — в em
+local STY = {
+    p = { k = 1, ind = 1.5 },
+    q = { k = 0.94, italic = true, left = 1.6, gap = 0.45, after = 0.45 },
+    h1 = { k = 1.45, bold = true, center = true, gap = 1.5, after = 0.8 },
+    h2 = { k = 1.25, bold = true, center = true, gap = 1.3, after = 0.6 },
+    h3 = { k = 1.08, bold = true, center = true, gap = 1.0, after = 0.45 },
+}
+
+local function wrap_block(kind, text, bi, G, out)
+    local st = STY[kind] or STY.p
+    local size = round(G.fs * st.k)
+    local bold, italic = st.bold == true, st.italic == true
+    local lh = bold and round(size * 1.28) or round(size * 1.5)
+    local left = (st.left or 0) * G.fs
+    local avail = G.pw - left * 2
+    local ind = (st.ind or 0) * G.fs
+    local sp = cwidth(" ", bold) * size
+    local line, lw, wstart, wi, first = {}, 0, 1, 0, true
+    local start_n = #out + 1
+    local function emit()
+        out[#out + 1] = { t = table.concat(line, " "), s = size, b = bold, i = italic, x = left + (first and ind or 0),
+            c = st.center, h = lh, lh = lh, gap = first and (st.gap or 0) * G.lh or 0, blk = bi, w = wstart,
+            head = bold, first = first }
+        first, line, lw = false, {}, 0
+    end
+    for word in text:gmatch("%S+") do
+        wi = wi + 1
+        local ww = 0
+        for c in utf8_iter(word) do ww = ww + cwidth(c, bold) end
+        ww = ww * size
+        local lim = avail - (first and ind or 0)
+        if #line > 0 and lw + sp + ww > lim then emit(); lim = avail end
+        if #line == 0 then wstart = wi end
+        if ww > lim then
+            -- очень длинное «слово» (ссылка, ряд символов): режем по буквам
+            local piece, pw = {}, 0
+            for c in utf8_iter(word) do
+                local w1 = cwidth(c, bold) * size
+                if pw + w1 > lim and #piece > 0 then
+                    line = { table.concat(piece) }; emit(); lim = avail
+                    piece, pw = {}, 0
+                end
+                piece[#piece + 1] = c; pw = pw + w1
+            end
+            line, lw = { table.concat(piece) }, pw
+        else
+            line[#line + 1] = word
+            lw = lw + (#line > 1 and sp or 0) + ww
+        end
+    end
+    if #line > 0 then emit() end
+    if #out >= start_n and st.after then out[#out].h = out[#out].h + st.after * G.lh end
+    return wi
+end
+
+local function page_of(b, w)
+    local best = 1
+    for p, pg in ipairs(RD.pages) do
+        local l = RD.lines[pg.first]
+        if l.blk < b or (l.blk == b and l.w <= w) then best = p else break end
+    end
+    return best
+end
+
+local function anchor_of(p)
+    local pg = RD.pages[p]
+    if not pg then return nil end
+    local l = RD.lines[pg.first]
+    return { b = l.blk, w = l.w }
+end
+
+local function layout()
+    local G = geom()
+    local key = G.fs .. "|" .. G.pw .. "|" .. H
+    if RD.key == key or not RD.blocks then return G end
+    local t0 = now()
+    if RD.page and RD.page > 0 and RD.pages[RD.page] then RD.anchor = anchor_of(RD.page) end
+    local lines, words = {}, 0
+    for bi, blk in ipairs(RD.blocks) do
+        local kind, text = blk[1], blk[2]
+        if kind == "pb" then lines[#lines + 1] = { pb = true, blk = bi, w = 0 }
+        elseif type(text) == "string" and text ~= "" then words = words + wrap_block(kind, text, bi, G, lines) end
+    end
+    local avail = G.bottom - G.top
+    -- заголовок не остаётся внизу страницы один: тянет за собой пару строк текста
+    for i, l in ipairs(lines) do
+        if l.head and l.first then
+            local h, j = l.h, i + 1
+            while lines[j] and not lines[j].pb and lines[j].blk == l.blk do h = h + lines[j].h; j = j + 1 end
+            local n = 0
+            while n < 2 and lines[j] and not lines[j].pb and not lines[j].head do
+                h = h + lines[j].h + lines[j].gap; j = j + 1; n = n + 1
+            end
+            l.keep = math.min(h, avail)
+        end
+    end
+    local pages, pg, y = {}, nil, 0
+    for i, l in ipairs(lines) do
+        if l.pb then
+            pg = nil
+        else
+            local gap = pg and l.gap or 0
+            local need = gap + math.max(l.h, l.keep or 0)
+            if pg and y + need > avail + 0.5 then pg = nil; gap = 0 end
+            if not pg then pg = { first = i, last = i }; pages[#pages + 1] = pg; y = 0 end
+            l.py = y + gap
+            y = y + gap + l.h
+            pg.last = i
+        end
+    end
+    RD.lines, RD.pages, RD.key, RD.words = lines, pages, key, words
+    -- страница каждого блока и каждой главы оглавления
+    local bpage = {}
+    for p, g in ipairs(pages) do
+        for i = g.first, g.last do
+            local b = lines[i].blk
+            if not bpage[b] then bpage[b] = p end
+        end
+    end
+    local nxt = #pages
+    for b = #RD.blocks, 1, -1 do
+        if bpage[b] then nxt = bpage[b] else bpage[b] = nxt end
+    end
+    RD.tocp = {}
+    for i, t in ipairs(RD.toc) do RD.tocp[i] = bpage[(tonumber(t[2]) or 0) + 1] or 1 end
+    if RD.anchor then RD.page = page_of(RD.anchor.b, RD.anchor.w) end
+    RD.page = clamp(RD.page or 0, 0, #pages)
+    msg.verbose(string.format("читалка: %d страниц, вёрстка %.0f мс", #pages, (now() - t0) * 1000))
+    return G
+end
+
+local function chapter_idx(p)
+    local idx
+    for i, tp in ipairs(RD.tocp or {}) do
+        if tp <= p then idx = i else break end
+    end
+    return idx
+end
+
+local save_timer
+local function remember()
+    local n = #RD.pages
+    if not RD.path or n == 0 then return end
+    local a = anchor_of(RD.page)
+    local prev = state.books[RD.path]
+    if RD.page == 0 and not (type(prev) == "table" and prev.b) then return end
+    state.books[RD.path] = { b = a and a.b or 1, w = a and a.w or 0, pct = RD.page / n, t = os.time(),
+        done = RD.page >= n or nil }
+    RD.anchor = a
+    if save_timer then save_timer:kill() end
+    save_timer = mp.add_timeout(1.5, save_state)
+end
+
+local function turn(d)
+    local n = #RD.pages
+    if RD.loading or n == 0 then return end
+    local p = clamp(RD.page + d, 0, n)
+    if p == RD.page then
+        if d > 0 then toast("Это последняя страница", 1.5) end
+        return
+    end
+    RD.page = p
+    remember()
+    request_render()
+end
+
+local function chapter_jump(d)
+    if RD.loading or #RD.pages == 0 then return end
+    local tp = RD.tocp or {}
+    if #tp == 0 then turn(d * 10); return end
+    local target
+    if d > 0 then
+        for _, p in ipairs(tp) do if p > RD.page then target = p; break end end
+        target = target or #RD.pages
+    else
+        for _, p in ipairs(tp) do if p < RD.page then target = p end end
+        target = target or 0
+    end
+    RD.page = target
+    remember()
+    request_render()
+end
+
+local function set_size(d)
+    local r = rs()
+    local ns = clamp(r.size + d, SIZE_MIN, SIZE_MAX)
+    if ns == r.size then return end
+    if RD.page > 0 then RD.anchor = anchor_of(RD.page) end
+    r.size = ns
+    RD.key = nil
+    save_state()
+    toast("Размер текста: " .. ns, 1.2)
+    request_render()
+end
+
+local function cycle_theme()
+    local r = rs()
+    r.theme = r.theme % #THEMES + 1
+    save_state()
+    toast("Тема: " .. THEMES[r.theme].name, 1.2)
+    request_render()
+end
+
+local reader_bindings, toc_bindings
+
+local function close_reader()
+    remember()
+    if save_timer then save_timer:kill(); save_timer = nil end
+    save_state()
+    local path = RD.path
+    RD = { path = nil, pages = {} }
+    thumbs_clear()
+    enter_browser(path)
+end
+
+local function open_toc()
+    if not RD.toc or #RD.toc == 0 then toast("В этой книге нет оглавления", 1.8); return end
+    RD.toc_open = true
+    RD.toc_cur = chapter_idx(RD.page) or 1
+    set_bindings(toc_bindings())
+    request_render()
+end
+
+local function close_toc()
+    RD.toc_open = false
+    set_bindings(reader_bindings())
+    request_render()
+end
+
+local function toc_go(i)
+    i = i or RD.toc_cur
+    if RD.tocp and RD.tocp[i] then RD.page = RD.tocp[i]; remember() end
+    close_toc()
+end
+
+local function reader_click()
+    if handle_hits() then return end
+    local x = mouse_virtual()
+    if not x then return end
+    turn(x < W * 0.35 and -1 or 1)
+end
+
+reader_bindings = function()
+    return {
+        { K.right, function() turn(1) end, true },
+        { K.left, function() turn(-1) end, true },
+        { K.rt, function() turn(1) end, true },
+        { K.lt, function() turn(-1) end, true },
+        { K.ok, function() turn(1) end, true },
+        { K.space, function() turn(1) end, true },
+        { K.rb, function() chapter_jump(1) end },
+        { K.lb, function() chapter_jump(-1) end },
+        { K.up, function() set_size(2) end },
+        { K.down, function() set_size(-2) end },
+        { K.y, cycle_theme },
+        { K.x, open_toc },
+        { K.back, close_reader },
+        { K.quit, function() remember(); save_state(); mp.command("quit") end },
+        { { "MBTN_LEFT" }, reader_click },
+        { { "WHEEL_UP" }, function() turn(-1) end },
+        { { "WHEEL_DOWN" }, function() turn(1) end },
+    }
+end
+
+toc_bindings = function()
+    local function mv(d)
+        RD.toc_cur = clamp(RD.toc_cur + d, 1, #RD.toc)
+        request_render()
+    end
+    return {
+        { K.up, function() mv(-1) end, true },
+        { K.down, function() mv(1) end, true },
+        { K.lb, function() mv(-8) end, true },
+        { K.rb, function() mv(8) end, true },
+        { K.ok, function() toc_go() end },
+        { K.back, close_toc },
+        { K.x, close_toc },
+        { K.left, close_toc },
+        { K.quit, function() remember(); save_state(); mp.command("quit") end },
+        { { "MBTN_LEFT" }, function() if not handle_hits() then close_toc() end end },
+        { { "WHEEL_UP" }, function() mv(-1) end },
+        { { "WHEEL_DOWN" }, function() mv(1) end },
+    }
+end
+
+local function load_text(file)
+    local f = io.open(file, "r")
+    if not f then return false end
+    local data = utils.parse_json(f:read("*a") or "")
+    f:close()
+    if type(data) ~= "table" or type(data.blocks) ~= "table" or #data.blocks == 0 then return false end
+    RD.blocks = data.blocks
+    RD.toc = type(data.toc) == "table" and data.toc or {}
+    RD.title = data.title or RD.title
+    RD.author = data.author
+    RD.annotation = data.annotation
+    RD.cover = data.cover
+    RD.loading, RD.key = false, nil
+    if not RD.anchor then RD.page = 0 end
+    return true
+end
+
+Book.open = function(path)
+    local src = file_src(path)
+    if not src then toast("Файл недоступен", 2); return end
+    local _, ext, title = name_kind(basename(path))
+    RD = { path = path, src = { path = path, kind = "book", size = src.size, mtime = src.mtime, title = title },
+        mkey = src_key(src), ext = ext, title = title, loading = true, page = 0, pages = {}, toc = {} }
+    local bk = state.books[path]
+    if type(bk) == "table" and bk.b and not bk.done then RD.anchor = { b = bk.b, w = bk.w or 0 } end
+    mode = "reader"
+    thumbs_clear()
+    set_bindings(reader_bindings())
+    local file = Book.base(RD.mkey) .. ".text.json"
+    if not load_text(file) then
+        local script = mp.command_native({ "expand-path", "~~/bin/deck-book.py" })
+        local me = RD
+        mp.command_native_async({ name = "subprocess", playback_only = false, capture_stdout = true, capture_stderr = true,
+            args = { o.python, script, "text", path, Book.base(RD.mkey) } }, function(_, res)
+            if RD ~= me then return end
+            Book.info[RD.mkey] = nil
+            if not load_text(file) then
+                RD.loading = false
+                RD.err = "Не получилось прочитать книгу"
+                msg.warn("deck-book: " .. tostring(res and res.stderr))
+            end
+            request_render()
+        end)
+    end
+    request_render()
+end
+
+Book.busy = function() return mode == "reader" and RD.loading end
+
+---------------------------------------------------------------------------
+
+local function fmt_read_time(words)
+    local m = math.max(1, round(words / 200))
+    if m < 60 then return m .. " мин" end
+    local h = math.floor(m / 60)
+    return h .. " ч " .. (m % 60) .. " мин"
+end
+
+local function draw_title_page(a)
+    local G = layout()
+    local bi = Book.get(RD.src) or {}
+    local title = RD.title or bi.title or ""
+    local author = RD.author or bi.author
+    local ch = 452
+    local cw = round(ch * 0.66)
+    local tw = math.min(560, W - cw - 56 - 120)
+    local x0 = round((W - cw - 56 - tw) / 2)
+    local cy = round((H - ch) / 2) - 18
+    local amb = C.book
+    local file, st, pw, ph = thumb_file(RD.src, cw, ch, "card10", true, true)
+    if st == "ready" then amb = thumb_color(file, pw, ph) or amb end
+    draw_bg(a, amb)
+    a:shape(circle(x0 + cw / 2, cy + ch / 2, ch * 0.62), amb, 0xB0, "\\blur90")
+    Book.gen_cover(a, x0, cy, cw, ch, title, author)
+    if st == "ready" then thumb_show(1, file, x0, cy, pw, ph) end
+    draw_status(a, 44)
+
+    local x, y = x0 + cw + 56, cy + 34
+    local eyebrow = "КНИГА" .. (RD.ext and ("  ·  " .. upper(RD.ext)) or "")
+    a:shape(circle(x + 5, y, 5), C.book, 0)
+    a:text(x + 18, y, eyebrow, 14, C.book, { bold = true, sp = 1.5 })
+    y = y + 50
+    for _, l in ipairs(Book.wrap(title, 38, tw, 3)) do
+        a:text(x, y, l, 38, C.text, { bold = true })
+        y = y + 46
+    end
+    if author and author ~= "" then
+        a:text(x, y + 2, fit(author, 22, tw), 22, C.text2)
+        y = y + 40
+    end
+    local n = #RD.pages
+    if n > 0 then
+        local meta = n .. " " .. plural(n, "страница", "страницы", "страниц") .. "  ·  ≈ " .. fmt_read_time(RD.words or 0)
+        a:text(x, y + 4, meta, 16, C.muted, { bold = true })
+        y = y + 40
+    end
+    if RD.annotation and RD.annotation ~= "" then
+        y = y + 6
+        for _, l in ipairs(Book.wrap(RD.annotation, 17, tw, 5)) do
+            a:text(x, y, l, 17, C.text2, { alpha = 0x30 })
+            y = y + 25
+        end
+    end
+    local bk = state.books[RD.path]
+    local pct = type(bk) == "table" and not bk.done and bk.pct or nil
+    local by = cy + ch - 22
+    local label = (pct and pct > 0) and ("Продолжить  ·  " .. math.max(1, round(pct * 100)) .. "%") or "Читать"
+    local bx = Book.pill(a, x, by, "A", label, true, function() turn(1) end)
+    if #RD.toc > 0 then Book.pill(a, bx + 14, by, "X", "Оглавление", false, open_toc) end
+    if pct and pct > 0 then
+        a:shape(rrect(x, by - 52, tw, 4, 2), C.white, 0xD0)
+        a:shape(rrect(x, by - 52, math.max(4, tw * pct), 4, 2), C.book, 0)
+    end
+    draw_hints(a, 48, H - 40, {
+        { "A", "Читать" }, { "LR", "Листать" }, { "UD", "Размер текста" }, { "Y", "Тема: " .. theme().name },
+        { "B", "Назад", close_reader },
+    })
+end
+
+local function draw_toc(a, T)
+    a:shape(rrect(0, 0, W, H, 0), C.dark, 0x70)
+    local pw = math.min(520, W - 160)
+    local px = W - pw
+    a:shape(rrect(px - 30, 0, 30, H, 0), C.dark, 0x90, "\\blur16")
+    a:shape(rrect(px, 0, pw, H, 0), T.panel, 0)
+    a:text(px + 40, 58, "Оглавление", 26, T.text, { bold = true })
+    a:text(px + 40, 90, fit(RD.title or "", 15, pw - 80), 15, T.muted)
+    local rowh, top = 50, 128
+    local vis = math.floor((H - top - 70) / rowh)
+    local n = #RD.toc
+    local first = clamp(RD.toc_cur - math.floor(vis / 2), 1, math.max(1, n - vis + 1))
+    local curc = chapter_idx(RD.page)
+    for i = first, math.min(n, first + vis - 1) do
+        local y = top + (i - first) * rowh
+        local sel = i == RD.toc_cur
+        if sel then a:shape(rrect(px + 20, y, pw - 40, rowh - 6, 12), T.accent, 0x30) end
+        local col = sel and T.text or (i == curc and T.accent or T.text)
+        if i == curc then a:shape(circle(px + 38, y + (rowh - 6) / 2, 4), T.accent, 0) end
+        local pg = RD.tocp and RD.tocp[i] or 1
+        local ptxt = tostring(pg)
+        a:text(px + 54, y + (rowh - 6) / 2, fit(tostring(RD.toc[i][1] or ""), 18, pw - 150), 18, col,
+            { bold = sel or i == curc })
+        a:text(px + pw - 40, y + (rowh - 6) / 2, ptxt, 15, sel and T.text or T.muted, { an = 6, bold = sel })
+        add_hit(px + 20, y, px + pw - 20, y + rowh - 6, function()
+            if RD.toc_cur == i then toc_go(i) else RD.toc_cur = i; request_render() end
+        end)
+    end
+    if n > vis then
+        local sh = (H - top - 70)
+        local th = math.max(24, sh * vis / n)
+        local ty = top + (sh - th) * (first - 1) / math.max(1, n - vis)
+        a:shape(rrect(W - 12, ty, 4, th, 2), T.muted, 0x60)
+    end
+    a:shape(rrect(px, H - 64, pw, 64, 0), T.panel, 0)
+    -- подсказки в цветах темы (на светлой панели белые кнопки не видны)
+    local t1, t2, tb = C.text, C.text2, C.bg
+    C.text, C.text2, C.bg = T.text, T.muted, T.panel
+    draw_hints(a, px + 40, H - 34, { { "A", "Перейти" }, { "B", "Закрыть", close_toc } })
+    C.text, C.text2, C.bg = t1, t2, tb
+end
+
+local function draw_page(a)
+    local G = layout()
+    local T = theme()
+    a:shape(rrect(0, 0, W, H, 0), T.bg, 0)
+    local pg = RD.pages[RD.page]
+    if not pg then return end
+    -- шапка: книга слева, глава справа
+    local ci = chapter_idx(RD.page)
+    local chapter = ci and RD.toc[ci][1] or nil
+    local hw = (G.pw - 40) / 2
+    a:text(G.x, 46, fit(RD.title or "", 15, chapter and hw or G.pw), 15, T.muted, { bold = true })
+    if chapter then a:text(G.x + G.pw, 46, fit(tostring(chapter), 15, hw), 15, T.muted, { an = 6 }) end
+    -- текст страницы
+    for i = pg.first, pg.last do
+        local l = RD.lines[i]
+        local y = G.top + l.py + l.lh / 2
+        if l.c then
+            a:text(G.x + G.pw / 2, y, l.t, l.s, T.text, { an = 5, bold = l.b, italic = l.i })
+        else
+            a:text(G.x + l.x, y, l.t, l.s, l.i and T.text or T.text, { bold = l.b, italic = l.i, alpha = l.i and 0x18 or 0 })
+        end
+    end
+    -- низ: прогресс по книге, страница, сколько осталось в главе, часы
+    local n = #RD.pages
+    local fy = H - 50
+    a:shape(rrect(G.x, fy - 16, G.pw, 3, 1.5), T.muted, 0xB0)
+    if RD.tocp and #RD.tocp <= 40 then
+        for _, tp in ipairs(RD.tocp) do
+            if tp > 1 then a:shape(rrect(G.x + G.pw * (tp - 1) / n - 1, fy - 18, 2, 7, 1), T.muted, 0x70) end
+        end
+    end
+    a:shape(rrect(G.x, fy - 16, math.max(3, G.pw * RD.page / n), 3, 1.5), T.accent, 0)
+    a:text(G.x, fy + 6, RD.page .. " / " .. n, 15, T.muted, { bold = true })
+    local left
+    if ci and RD.tocp[ci + 1] then left = RD.tocp[ci + 1] - RD.page
+    elseif ci then left = n - RD.page + 1 end
+    local mid = left and left > 1 and ("До конца главы " .. (left - 1) .. " " .. plural(left - 1, "страница", "страницы", "страниц"))
+        or (left and "Последняя страница главы") or (math.floor(RD.page / n * 100) .. "%")
+    a:text(G.x + G.pw / 2, fy + 6, mid, 15, T.muted, { an = 5 })
+    a:text(G.x + G.pw, fy + 6, os.date("%H:%M"), 15, T.muted, { an = 6, bold = true })
+    if RD.toc_open then draw_toc(a, T) end
+end
+
+render_reader = function(a)
+    if RD.loading or RD.err then
+        draw_bg(a, C.book)
+        local cy = H / 2 - 30
+        if RD.err then
+            a:shape(circle(W / 2, cy - 30, 64), C.book, 0xD0)
+            icon(a, "book", W / 2, cy - 30, 60, C.book, 0)
+            a:text(W / 2, cy + 74, RD.err, 28, C.text, { an = 5, bold = true })
+            a:text(W / 2, cy + 112, fit(basename(RD.path or ""), 18, W - 200), 18, C.muted, { an = 5 })
+        else
+            draw_spinner(a, W / 2, cy)
+            a:text(W / 2, cy + 64, "Открываю книгу…", 26, C.text, { an = 5, bold = true })
+            a:text(W / 2, cy + 100, fit(RD.title or "", 18, W - 200), 18, C.muted, { an = 5 })
+        end
+        draw_hints(a, 48, H - 40, { { "B", "Назад", close_reader } })
+        return
+    end
+    layout()
+    if RD.page == 0 then
+        draw_title_page(a)
+        if RD.toc_open then draw_toc(a, theme()) end
+    else
+        draw_page(a)
+    end
+end
+
+Book.render = render_reader
+end)() -- читалка
+
+---------------------------------------------------------------------------
 -- Главный рендер
 ---------------------------------------------------------------------------
 
@@ -2494,6 +3296,9 @@ render = function()
     if mode == "browser" then
         render_browser(a)
         draw_toast(a, H - FOOT_H - 40)
+    elseif mode == "reader" then
+        Book.render(a)
+        draw_toast(a, 50)
     else
         render_player(a)
     end
@@ -2531,6 +3336,10 @@ mp.add_periodic_timer(0.2, function()
             or now() < vol_until or now() - seek_fx.t < 1 or upnext_left() ~= nil
         if vis or vis ~= last_vis or toast_on ~= last_toast then request_render() end
         last_vis = vis
+    elseif mode == "reader" then
+        local clock = os.date("%H:%M")
+        if Book.busy() or clock ~= last_clock or toast_on ~= last_toast then request_render() end
+        last_clock = clock
     else
         local clock = os.date("%H:%M")
         if clock ~= last_clock or toast_on ~= last_toast then request_render() end
