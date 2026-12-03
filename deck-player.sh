@@ -8,12 +8,15 @@ if ! flatpak info "$APP" >/dev/null 2>&1; then
     exit 1
 fi
 
-# --device=all          — доступ к геймпаду (Steam Input) из песочницы
-# --filesystem=…:ro     — флешки, microSD и домашняя папка только для чтения
+# --device=all             — доступ к геймпаду (Steam Input) из песочницы
+# --filesystem=…:ro        — флешки и microSD только для чтения
+# --filesystem=~/Videos    — сюда сохраняются файлы, принятые по Wi-Fi
+# --share=network          — приём файлов по Wi-Fi
 exec flatpak run \
     --device=all \
+    --share=network \
     --filesystem=/run/media:ro \
     --filesystem=/media:ro \
-    --filesystem=home:ro \
+    --filesystem=~/Videos:create \
     --filesystem="$DIR":ro \
     "$APP" --config-dir="$DIR/mpv" "$@"

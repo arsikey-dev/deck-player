@@ -19,6 +19,7 @@ local o = {
     slideshow = 5,         -- секунд на фото в слайд-шоу
     gamepad_bridge = true, -- читать геймпад через /dev/input (mpv из Flathub собран без SDL)
     python = "python3",
+    receiver_port = 8765,  -- порт приёма файлов по Wi-Fi
 }
 options.read_options(o, "deck_player")
 
@@ -180,6 +181,10 @@ end
 
 load_state()
 
+-- Приём файлов по Wi-Fi
+local RECV_DIR = os.getenv("DECK_PLAYER_RECV") or (HOME .. "/Videos/Deck Player")
+local R = { proc = nil, running = false, url = nil, host = nil, free = nil, current = nil, recent = {}, error = nil }
+
 ---------------------------------------------------------------------------
 -- Типы файлов и цвета
 ---------------------------------------------------------------------------
@@ -199,7 +204,7 @@ local C = {
     muted = "#7D8797", faint = "#2A313C", dark = "#000000", white = "#FFFFFF",
     accent = o.accent, violet = "#7B5CFF",
     video = "#FF5C7A", audio = "#2FD39A", image = "#FFB547", dir = "#8C9BFF",
-    drive = o.accent, sd = "#FF9F43", home = "#A78BFA", other = "#8A93A3", ok = "#2FD39A",
+    drive = o.accent, sd = "#FF9F43", home = "#A78BFA", wifi = "#22D3EE", other = "#8A93A3", ok = "#2FD39A",
 }
 local function kind_color(k) return C[k] or C.other end
 
@@ -291,6 +296,25 @@ local function icon(a, kind, cx, cy, s, color, alpha)
     elseif kind == "home" then
         a:shape(rrect(cx - s * 0.5, cy - s * 0.24, s, s * 0.48, s * 0.22), color, alpha)
         a:shape(rrect(cx - s * 0.24, cy - s * 0.16, s * 0.48, s * 0.32, s * 0.04), C.bg, 0x30)
+    elseif kind == "wifi" then
+        local by = cy + s * 0.34
+        local function arc(r1, r2)
+            local pts, n = {}, 10
+            local a1, a2 = -math.pi * 0.75, -math.pi * 0.25
+            for i = 0, n do
+                local t = a1 + (a2 - a1) * i / n
+                pts[#pts + 1] = cx + math.cos(t) * r2; pts[#pts + 1] = by + math.sin(t) * r2
+            end
+            for i = n, 0, -1 do
+                local t = a1 + (a2 - a1) * i / n
+                pts[#pts + 1] = cx + math.cos(t) * r1; pts[#pts + 1] = by + math.sin(t) * r1
+            end
+            return poly(pts)
+        end
+        a:shape(circle(cx, by - s * 0.02, s * 0.09), color, alpha)
+        a:shape(arc(s * 0.22, s * 0.34), color, alpha)
+        a:shape(arc(s * 0.46, s * 0.58), color, alpha)
+        a:shape(arc(s * 0.70, s * 0.82), color, alpha)
     elseif kind == "check" then
         a:shape(poly({ cx - s * 0.4, cy, cx - s * 0.26, cy - s * 0.14, cx - s * 0.1, cy + s * 0.04,
             cx + s * 0.3, cy - s * 0.36, cx + s * 0.44, cy - s * 0.22, cx - s * 0.1, cy + s * 0.32 }), color, alpha)
@@ -333,6 +357,16 @@ mp.observe_property("osd-dimensions", "native", function(_, d)
 end)
 
 pcall(mp.set_property, "background-color", C.bg)
+
+-- IPC-сокет mpv: через него приходят нажатия геймпада и события приёма файлов
+local function ensure_ipc()
+    local sock = mp.get_property("input-ipc-server") or ""
+    if sock == "" then
+        sock = (os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/deck-player-" .. utils.getpid() .. ".sock"
+        mp.set_property("input-ipc-server", sock)
+    end
+    return sock
+end
 
 local function add_hit(x1, y1, x2, y2, fn) hits[#hits + 1] = { x1, y1, x2, y2, fn } end
 
@@ -658,6 +692,12 @@ local function find_home_items()
         r = r:gsub("^%s+", ""):gsub("%s+$", "")
         if r ~= "" and utils.file_info(r) then add_drive(r, "drive", "Папка · " .. r) end
     end
+    local rfi = utils.file_info(RECV_DIR)
+    if rfi and rfi.is_dir then
+        add_drive(RECV_DIR, "home", "Steam Deck · ~/Videos/Deck Player")
+        items[#items].title = "Принятые по Wi-Fi"
+        items[#items].kind = "wifi"
+    end
     for _, hd in ipairs(HOME_DIRS) do
         local p = join(HOME, hd[1])
         local fi = utils.file_info(p)
@@ -667,6 +707,8 @@ local function find_home_items()
             if #items > n then items[#items].title = hd[2] end
         end
     end
+    items[#items + 1] = { title = "Приём по Wi-Fi", name = "wifi", path = "wifi:", kind = "wifi",
+        wifi = true, key = "~wifi" }
     return items
 end
 
@@ -817,10 +859,13 @@ local function play_folder(from_cursor)
     start_playback(paths, start, kind)
 end
 
+local open_wifi -- объявлено ниже
+
 local function activate()
     local it = B.items[B.cursor]
     if not it then return end
-    if it.is_dir then open_dir(it)
+    if it.wifi then open_wifi()
+    elseif it.is_dir then open_dir(it)
     elseif it.kind == "other" then start_playback({ it.path }, 1, "video")
     else play_folder(true) end
 end
@@ -1122,13 +1167,110 @@ player_bindings = function()
 end
 
 ---------------------------------------------------------------------------
+-- Приём файлов по Wi-Fi: deck-receiver.py — HTTP-сервер со страницей загрузки
+---------------------------------------------------------------------------
+
+local function receiver_start()
+    if R.running then return end
+    local script = mp.command_native({ "expand-path", "~~/bin/deck-receiver.py" })
+    if not script or not utils.file_info(script) then
+        R.error = "Не найден deck-receiver.py"
+        return
+    end
+    local sock = ensure_ipc()
+    R.running, R.error, R.url, R.host, R.current = true, nil, nil, nil, nil
+    R.proc = mp.command_native_async({ name = "subprocess",
+        args = { o.python, script, sock, RECV_DIR, tostring(o.receiver_port) },
+        playback_only = false, capture_stdout = true, capture_stderr = true }, function(_, res)
+        R.running, R.proc, R.url, R.host, R.current = false, nil, nil, nil, nil
+        if res and not res.killed_by_us and res.status ~= 0 then
+            R.error = R.error or ("Сервер приёма остановился (код " .. tostring(res.status) .. ")")
+            msg.warn("deck-receiver: " .. tostring(res.stderr or res.error_string))
+        end
+        request_render()
+    end)
+end
+
+local function receiver_stop()
+    if R.proc then mp.abort_async_command(R.proc) end
+    R.proc, R.running, R.url, R.host, R.current = nil, false, nil, nil, nil
+end
+
+local function toggle_receiver()
+    if R.running then
+        receiver_stop()
+        toast("Приём по Wi-Fi выключен", 1.5)
+    else
+        receiver_start()
+    end
+    request_render()
+end
+
+local function close_wifi()
+    B.screen = nil
+    set_bindings(browser_bindings())
+    load_items()
+    focus_path("wifi:")
+    request_render()
+end
+B.close_screen = close_wifi
+
+open_wifi = function()
+    B.screen = "wifi"
+    set_bindings({
+        { K.ok, function() B.open_received() end },
+        { K.back, close_wifi },
+        { K.left, close_wifi },
+        { K.y, toggle_receiver },
+        { K.quit, function() mp.command("quit") end },
+        { { "MBTN_LEFT" }, function() handle_hits() end },
+    })
+    receiver_start()
+    request_render()
+end
+
+B.open_received = function()
+    close_wifi()
+    mp.command_native({ name = "subprocess", args = { "mkdir", "-p", RECV_DIR },
+        playback_only = false, capture_stdout = true, capture_stderr = true })
+    load_items()
+    focus_path(RECV_DIR)
+    open_dir({ path = RECV_DIR, title = "Принятые по Wi-Fi", root = true, sub = "Steam Deck · ~/Videos/Deck Player" })
+end
+
+mp.register_script_message("deck-receiver", function(line)
+    local ev = utils.parse_json(line or "")
+    if type(ev) ~= "table" then return end
+    if ev.event == "ready" then
+        R.url, R.host, R.free = ev.url, ev.host, ev.free
+    elseif ev.event == "progress" then
+        R.current = { name = ev.name, done = ev.done or 0, total = ev.total or 0, speed = ev.speed or 0 }
+    elseif ev.event == "received" then
+        R.current = nil
+        R.free = ev.free or R.free
+        table.insert(R.recent, 1, { name = ev.name, size = ev.size })
+        while #R.recent > 20 do table.remove(R.recent) end
+        if mode == "browser" then
+            if B.screen ~= "wifi" then toast("Получено: " .. tostring(ev.name), 2.5) end
+            if B.path and (B.path == RECV_DIR or starts_with(B.path, RECV_DIR .. "/")) then reload_keep_focus() end
+        end
+    elseif ev.event == "error" then
+        R.current = nil
+        toast("Ошибка приёма: " .. tostring(ev.message), 3.5)
+    elseif ev.event == "fatal" then
+        R.error = tostring(ev.message)
+    end
+    if mode == "browser" then request_render() end
+end)
+
+---------------------------------------------------------------------------
 -- Рендер: браузер
 ---------------------------------------------------------------------------
 
 local LIST_TOP, ROW_H, FOOT_H = 120, 76, 72
 
 local function crumb_text()
-    if not B.path then return "DECK PLAYER" end
+    if B.screen or not B.path then return "DECK PLAYER" end
     local parts = {}
     if B.root then
         parts[1] = B.root.label
@@ -1143,6 +1285,7 @@ local function crumb_text()
 end
 
 local function title_text()
+    if B.screen == "wifi" then return "Приём по Wi-Fi" end
     if not B.path then return "Медиатека" end
     if B.root and B.path == B.root.path then return B.root.label end
     return basename(B.path)
@@ -1168,8 +1311,8 @@ local function draw_header(a)
     end
     a:text(tx, 40, crumb, 15, C.muted, { bold = true })
     a:text(tx, 68, fit(title_text(), 30, maxw), 30, C.text, { bold = true })
-    if B.path then
-        add_hit(40, 20, tx + 260, 90, function() go_back() end)
+    if B.path or B.screen then
+        add_hit(40, 20, tx + 260, 90, function() if B.screen then B.close_screen() else go_back() end end)
     end
     draw_status(a, 46)
 end
@@ -1178,7 +1321,7 @@ local function draw_footer(a, it)
     local y = H - FOOT_H / 2
     a:shape(rrect(48, H - FOOT_H, W - 96, 1, 0), C.faint, 0x20)
     local open_label = "Открыть"
-    if it and not it.is_dir then open_label = (it.kind == "image") and "Смотреть" or "Играть" end
+    if it and not it.is_dir and not it.wifi then open_label = (it.kind == "image") and "Смотреть" or "Играть" end
     local list = {}
     if it then list[#list + 1] = { "A", open_label, activate } end
     list[#list + 1] = { "B", B.path and "Назад" or "Выход", browser_back }
@@ -1198,6 +1341,10 @@ local function draw_footer(a, it)
 end
 
 local function item_sub(it)
+    if it.wifi then
+        if R.url then return "Включён · " .. R.url, C.wifi end
+        return "Передать файлы с компьютера по сети", C.muted
+    end
     if it.sub then return it.sub, C.muted end
     local date = it.mtime and os.date("%d.%m.%Y", it.mtime) or ""
     if it.is_dir then return "Папка" .. (date ~= "" and (" · " .. date) or ""), C.muted end
@@ -1220,7 +1367,83 @@ local function draw_empty(a, kind, title, sub)
     a:text(W / 2, cy + 104, sub, 19, C.muted, { an = 5 })
 end
 
+local function draw_spinner(a, cx, cy)
+    local t = now()
+    for i = 0, 7 do
+        local ang = i / 8 * math.pi * 2
+        local phase = ((t * 8) - i) % 8
+        local alpha = clamp(math.floor(phase * 28), 0, 0xE0)
+        a:shape(circle(cx + math.cos(ang) * 22, cy + math.sin(ang) * 22, 5), C.white, alpha)
+    end
+end
+
+local function render_wifi(a)
+    draw_bg(a)
+    draw_header(a)
+    local x0, y0, cw, ch = 40, 116, W - 80, 268
+    a:shape(rrect(x0, y0, cw, ch, 24), C.wifi, 0xA0, "\\blur18")
+    a:shape(rrect(x0, y0, cw, ch, 24), "#0F1820", 0)
+    a:shape(rrect(x0 + 1, y0 + 1, cw - 2, ch - 2, 23), C.wifi, 0xEC)
+    local icx, icy = x0 + 120, y0 + ch / 2
+    a:shape(circle(icx, icy, 70), C.wifi, 0xD4)
+    icon(a, "wifi", icx, icy, 78, C.wifi, 0)
+    local tx = x0 + 230
+    local maxw = x0 + cw - tx - 32
+    if R.url then
+        a:text(tx, y0 + 52, "Откройте в браузере на Mac или ПК:", 20, C.text2)
+        a:text(tx, y0 + 104, fit(R.url, 48, maxw), 48, C.text, { bold = true })
+        if R.host then a:text(tx, y0 + 152, fit("или  " .. R.host, 20, maxw), 20, C.wifi, { bold = true }) end
+        a:text(tx, y0 + 198, "Компьютер и Steam Deck должны быть в одной Wi-Fi сети", 17, C.muted)
+        a:text(tx, y0 + 226, fit("Файлы сохраняются в ~/Videos/Deck Player"
+            .. (R.free and ("  ·  свободно " .. fmt_size(R.free)) or ""), 17, maxw), 17, C.muted)
+    elseif R.running then
+        draw_spinner(a, tx + 24, y0 + ch / 2)
+        a:text(tx + 64, y0 + ch / 2, "Включаю приём…", 26, C.text, { bold = true })
+    else
+        a:text(tx, y0 + ch / 2 - 22, R.error and "Не удалось включить приём" or "Приём выключен", 32, C.text, { bold = true })
+        a:text(tx, y0 + ch / 2 + 22, fit(R.error or "Нажмите Y, чтобы включить", 19, maxw), 19, C.muted)
+    end
+
+    local y = y0 + ch + 44
+    if R.current then
+        local c = R.current
+        local frac = c.total > 0 and clamp(c.done / c.total, 0, 1) or 0
+        a:text(48, y, "ПРИНИМАЮ", 15, C.muted, { bold = true })
+        a:text(48, y + 34, fit(c.name, 24, W - 96 - 260), 24, C.text, { bold = true })
+        a:text(W - 48, y + 34, string.format("%d%%  ·  %s/с", math.floor(frac * 100), fmt_size(c.speed)), 19, C.text2,
+            { an = 6, bold = true })
+        a:shape(rrect(48, y + 60, W - 96, 8, 4), C.white, 0xD8)
+        a:shape(rrect(48, y + 60, math.max(8, (W - 96) * frac), 8, 4), C.wifi, 0)
+        a:text(48, y + 88, fmt_size(c.done) .. " из " .. fmt_size(c.total), 16, C.muted)
+        y = y + 128
+    elseif R.url then
+        a:text(48, y + 4, "Ожидание файлов…", 20, C.muted, { bold = true })
+        y = y + 52
+    end
+    if #R.recent > 0 then
+        a:text(48, y, "ПОЛУЧЕНО", 15, C.muted, { bold = true })
+        y = y + 36
+        local rows = math.max(0, math.floor((H - FOOT_H - 12 - y) / 38) + 1)
+        for i = 1, math.min(rows, #R.recent) do
+            local r = R.recent[i]
+            a:shape(circle(60, y, 11), C.ok, 0xB0)
+            icon(a, "check", 60, y, 13, C.ok, 0)
+            a:text(84, y, fit(r.name, 19, W - 96 - 220), 19, C.text2)
+            a:text(W - 48, y, fmt_size(r.size), 17, C.muted, { an = 6 })
+            y = y + 38
+        end
+    end
+
+    a:shape(rrect(48, H - FOOT_H, W - 96, 1, 0), C.faint, 0x20)
+    draw_hints(a, 48, H - FOOT_H / 2, {
+        { "A", "Открыть принятые", function() B.open_received() end },
+        { "Y", R.running and "Выключить приём" or "Включить приём", toggle_receiver },
+        { "B", "Назад", close_wifi },
+    })
+end
+
 local function render_browser(a)
+    if B.screen == "wifi" then render_wifi(a); return end
     draw_bg(a)
     draw_header(a)
 
@@ -1300,7 +1523,12 @@ local function render_browser(a)
         a:text(nx, y + rh / 2 + 15, fit(sub, 16, maxw), 16, sub_col, { bold = sub_col ~= C.muted })
         -- правая часть
         local ex = rx + rw - 20
-        if it.is_dir then
+        if it.wifi then
+            if R.running then
+                a:shape(rrect(ex - 52, y + rh / 2 - 13, 52, 26, 8), C.wifi, 0xC0)
+                a:text(ex - 26, y + rh / 2 + 1, "ВКЛ", 14, C.wifi, { an = 5, bold = true })
+            end
+        elseif it.is_dir then
             icon(a, "chevron", ex - 8, y + rh / 2, 22, sel and C.text or C.muted, 0)
         elseif it.ext then
             local bt = it.ext:upper()
@@ -1389,16 +1617,6 @@ local function playlist_label()
     local pos = mp.get_property_number("playlist-pos", 0)
     if count > 1 then return (pos + 1) .. " из " .. count end
     return nil
-end
-
-local function draw_spinner(a, cx, cy)
-    local t = now()
-    for i = 0, 7 do
-        local ang = i / 8 * math.pi * 2
-        local phase = ((t * 8) - i) % 8
-        local alpha = clamp(math.floor(phase * 28), 0, 0xE0)
-        a:shape(circle(cx + math.cos(ang) * 22, cy + math.sin(ang) * 22, 5), C.white, alpha)
-    end
 end
 
 local function draw_info(a)
@@ -1643,11 +1861,7 @@ local function start_gamepad_bridge()
         msg.warn("deck-gamepad.py не найден")
         return
     end
-    local sock = mp.get_property("input-ipc-server") or ""
-    if sock == "" then
-        sock = (os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/deck-player-" .. utils.getpid() .. ".sock"
-        mp.set_property("input-ipc-server", sock)
-    end
+    local sock = ensure_ipc()
     mp.command_native_async({ name = "subprocess", args = { o.python, script, sock },
         playback_only = false, capture_stdout = true, capture_stderr = true }, function(_, res)
         if res and res.status ~= 0 and not res.killed_by_us then
