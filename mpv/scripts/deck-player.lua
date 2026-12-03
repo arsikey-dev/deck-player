@@ -17,6 +17,8 @@ local o = {
     seek_small = 10,
     seek_big = 60,
     slideshow = 5,         -- секунд на фото в слайд-шоу
+    gamepad_bridge = true, -- читать геймпад через /dev/input (mpv из Flathub собран без SDL)
+    python = "python3",
 }
 options.read_options(o, "deck_player")
 
@@ -1633,7 +1635,35 @@ end)
 
 mp.register_event("shutdown", function() save_state() end)
 
+-- Мост геймпада: deck-gamepad.py читает /dev/input и шлёт keydown/keyup в IPC
+local function start_gamepad_bridge()
+    if not o.gamepad_bridge then return end
+    local script = mp.command_native({ "expand-path", "~~/bin/deck-gamepad.py" })
+    if not script or not utils.file_info(script) then
+        msg.warn("deck-gamepad.py не найден")
+        return
+    end
+    local sock = mp.get_property("input-ipc-server") or ""
+    if sock == "" then
+        sock = (os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/deck-player-" .. utils.getpid() .. ".sock"
+        mp.set_property("input-ipc-server", sock)
+    end
+    mp.command_native_async({ name = "subprocess", args = { o.python, script, sock },
+        playback_only = false, capture_stdout = true, capture_stderr = true }, function(_, res)
+        if res and res.status ~= 0 and not res.killed_by_us then
+            msg.warn("мост геймпада завершился: " .. tostring(res.status) .. " " .. tostring(res.stderr or res.error_string))
+            toast("Геймпад недоступен — работает сенсорный экран", 4)
+        end
+    end)
+end
+
+mp.register_script_message("deck-gamepad", function(text)
+    msg.info(text)
+    if text:find("не ") or text:find("нет ") then toast(text, 4) end
+end)
+
 -- Старт
+start_gamepad_bridge()
 set_bindings(browser_bindings())
 load_items()
 drive_sig = drives_signature(B.items)

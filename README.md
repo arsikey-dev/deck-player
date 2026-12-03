@@ -89,24 +89,17 @@ git -C ~/deck-player pull && bash ~/deck-player/install.sh
 
 ## Если кнопки не реагируют
 
-Deck Player читает геймпад через SDL, его отдаёт Steam Input. Если ввод не доходит:
+mpv из Flathub собран без поддержки геймпада, поэтому кнопки читает отдельный маленький мост
+`mpv/bin/deck-gamepad.py`. Он берёт события виртуального геймпада Steam Input из `/dev/input`
+и передаёт их в плеер. Сразу после запуска внизу экрана видно, нашёл ли он геймпад.
 
-1. В Game Mode нажмите **Steam** → настройки контроллера Deck Player →
-   выберите шаблон **«Геймпад»** (Gamepad).
-2. Запасной вариант: назначьте кнопкам клавиши (в Steam Input это «Клавиатура»).
-
-| Кнопка | Клавиша |
-|---|---|
-| D-pad | Стрелки |
-| A | Enter |
-| B | Esc |
-| X | `x` |
-| Y | `y` |
-| LB / RB | Page Up / Page Down |
-| LT / RT | Home / End |
-| View | Tab |
-| Menu | `m` |
-| L3 / R3 | `r` / `f` |
+- **«Геймпад не найден»**: нажмите Steam → настройки контроллера Deck Player и выберите шаблон
+  **«Геймпад»** (Gamepad), затем перезапустите плеер.
+- **«Нет доступа к /dev/input»** или **«Геймпад недоступен»**: пришлите вывод этой команды из Konsole:
+  ```bash
+  ls -l /dev/input/ && flatpak run --command=python3 io.mpv.Mpv --version
+  ```
+- Пока кнопки не работают, плеером можно управлять с сенсорного экрана.
 
 ## Настройки
 
@@ -121,6 +114,7 @@ Deck Player читает геймпад через SDL, его отдаёт Stea
 
 ```
 deck-player.sh                 запуск mpv (Flatpak) с доступом к /run/media и геймпаду
+mpv/bin/deck-gamepad.py        мост геймпада: /dev/input → команды mpv
 install.sh                     установка на Deck
 mpv/mpv.conf                   настройки mpv только для этого плеера
 mpv/scripts/deck-player.lua    весь интерфейс: браузер, оверлей плеера, миниатюры, прогресс
